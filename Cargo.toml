@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/aster",
+    "crates/variational",
     "bins/node",
     "tools/capture",
     "tools/rust-comments",
