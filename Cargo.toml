@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/aster",
+    "crates/variational",
     "bins/node",
     "tools/capture",
     "tools/rust-comments",
@@ -18,6 +19,7 @@ publish = false
 
 [workspace.dependencies]
 # NautilusTrader v2.0.0rc9
+nautilus-backtest = "=0.68.0"
 nautilus-binance = "=0.68.0"
 nautilus-common = { version = "=0.68.0", features = ["live"] }
 nautilus-core = "=0.68.0"

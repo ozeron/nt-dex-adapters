@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 log = "0.4"
+nautilus-backtest.workspace = true
 nautilus-common.workspace = true
 nautilus-core.workspace = true
 nautilus-binance.workspace = true
@@ -17,7 +18,14 @@ nautilus-live = { workspace = true, features = ["streaming"] }
 nautilus-model.workspace = true
 nautilus-persistence.workspace = true
 nt-dex-aster = { path = "../../crates/aster" }
+nt-dex-variational = { path = "../../crates/variational" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tempfile = "3"
+tokio-tungstenite = "0.30"
+tokio = { version = "1", features = ["io-util", "net"] }
 
 [lints]
 workspace = true

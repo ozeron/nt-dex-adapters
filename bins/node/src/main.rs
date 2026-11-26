@@ -6,11 +6,14 @@
 //! - `record <catalog-dir> [--minutes N] [--rotate-secs N] (--all | SYMBOL...)` runs
 //!   the Aster data client live and streams everything it publishes into a
 //!   Parquet catalog.
+//! - `record-variational` records Omni perpetual mark observations.
+//! - `replay-variational` replays catalog marks through a data-only backtest.
 //! - `summary <catalog-dir>` prints what a catalog holds.
 
 #![expect(clippy::print_stdout, reason = "command-line tool reporting results")]
 
 mod record;
+mod variational;
 
 use std::{collections::BTreeMap, fs::File, io::BufReader, path::Path, time::Duration};
 
@@ -30,6 +33,8 @@ use nt_dex_aster::replay::replay_capture;
 const USAGE: &str = "usage:
   nt-dex-node import-capture <capture.jsonl> <catalog-dir>
   nt-dex-node record <catalog-dir> [--minutes N] [--rotate-secs N] (--all | SYMBOL...)
+  nt-dex-node record-variational <catalog-dir> [--minutes N] [--debug-frames] [--rest] [SYMBOL...]
+  nt-dex-node replay-variational <catalog-dir> [YYYY-MM-DD]
   nt-dex-node summary <catalog-dir>";
 
 fn open_catalog(dir: &str) -> ParquetDataCatalog {
@@ -230,6 +235,11 @@ async fn main() -> anyhow::Result<()> {
     match args.as_slice() {
         ["import-capture", capture, catalog_dir] => import_capture(capture, catalog_dir),
         ["summary", catalog_dir] => summary(catalog_dir),
+        ["record-variational", catalog_dir, rest @ ..] => {
+            variational::record(catalog_dir, rest).await
+        }
+        ["replay-variational", catalog_dir] => variational::replay(catalog_dir, None),
+        ["replay-variational", catalog_dir, day] => variational::replay(catalog_dir, Some(day)),
         ["record", rest @ ..] => record::record(record_options(rest)?).await,
         _ => anyhow::bail!("{USAGE}"),
     }
