@@ -193,7 +193,7 @@ fn is_staged_file(path: &Path) -> bool {
                 == feather)
 }
 
-fn staged_files(dir: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
+pub(crate) fn staged_files(dir: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
     fn walk(dir: &Path, found: &mut BTreeSet<PathBuf>) -> anyhow::Result<()> {
         let entries = std::fs::read_dir(dir)
             .with_context(|| format!("cannot read staging directory {}", dir.display()))?;
@@ -257,19 +257,16 @@ fn verify(
     Ok(())
 }
 
-fn streaming_config(
-    options: &RecordOptions,
-    staging_dir: String,
+pub(crate) fn streaming_config(
+    catalog_dir: &str,
+    rotate: Duration,
+    staging_dir: &str,
 ) -> anyhow::Result<StreamingConfig> {
-    let rotate_ns = u64::try_from(options.rotate.as_nanos()).context("rotation too long")?;
-    let promote_ms = u64::try_from(options.rotate.as_millis()).context("rotation too long")?;
+    let rotate_ns = u64::try_from(rotate.as_nanos()).context("rotation too long")?;
+    let promote_ms = u64::try_from(rotate.as_millis()).context("rotation too long")?;
     let mut streaming = StreamingConfig::new(
-        staging_dir,
-        Some(DataCatalogConfig::new(
-            options.catalog_dir.clone(),
-            None,
-            None,
-        )),
+        staging_dir.to_owned(),
+        Some(DataCatalogConfig::new(catalog_dir.to_owned(), None, None)),
         1_000,
         false,
         RotationConfig::Interval {
@@ -315,7 +312,7 @@ pub(crate) async fn record(options: RecordOptions) -> anyhow::Result<()> {
             stranded.len()
         );
     }
-    let streaming = streaming_config(&options, staging_dir.clone())?;
+    let streaming = streaming_config(&options.catalog_dir, options.rotate, &staging_dir)?;
 
     let log_config = LoggerConfig {
         stdout_level: LevelFilter::Info,

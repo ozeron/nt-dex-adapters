@@ -3921,6 +3921,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "nautilus-backtest"
+version = "0.68.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b64439f1e4bc8a2ad46d41d8ad74495746196f1d6865a659ea10633e06484a4"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "bon",
+ "indexmap 2.14.2",
+ "jiff 0.2.46",
+ "log",
+ "nautilus-analysis",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-data",
+ "nautilus-execution",
+ "nautilus-model",
+ "nautilus-portfolio",
+ "nautilus-risk",
+ "nautilus-system",
+ "nautilus-trading",
+ "parking_lot 0.13.0",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "ustr",
+]
+
+[[package]]
 name = "nautilus-binance"
 version = "0.68.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4527,7 +4558,9 @@ name = "nt-dex-node"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "log",
+ "nautilus-backtest",
  "nautilus-binance",
  "nautilus-common",
  "nautilus-core",
@@ -4537,7 +4570,10 @@ dependencies = [
  "nautilus-model",
  "nautilus-persistence",
  "nt-dex-aster",
+ "nt-dex-variational",
+ "tempfile",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
@@ -4546,6 +4582,26 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ra-ap-rustc_lexer",
+]
+
+[[package]]
+name = "nt-dex-variational"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "nautilus-network",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
