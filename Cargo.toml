@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/aster",
+    "crates/ondo-perps",
     "crates/variational",
     "bins/node",
     "tools/capture",
@@ -23,6 +24,7 @@ nautilus-backtest = "=0.68.0"
 nautilus-binance = "=0.68.0"
 nautilus-common = { version = "=0.68.0", features = ["live"] }
 nautilus-core = "=0.68.0"
+nautilus-execution = "=0.68.0"
 nautilus-hyperliquid = "=0.68.0"
 nautilus-lighter = "=0.68.0"
 # No features here: `streaming` pulls in persistence and datafusion, so only

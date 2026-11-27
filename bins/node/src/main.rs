@@ -6,12 +6,14 @@
 //! - `record <catalog-dir> [--minutes N] [--rotate-secs N] (--all | SYMBOL...)` runs
 //!   the Aster data client live and streams everything it publishes into a
 //!   Parquet catalog.
+//! - `record-ondo`, `import-ondo-trades` and `replay-ondo` cover Ondo market data.
 //! - `record-variational` records Omni perpetual mark observations.
 //! - `replay-variational` replays catalog marks through a data-only backtest.
 //! - `summary <catalog-dir>` prints what a catalog holds.
 
 #![expect(clippy::print_stdout, reason = "command-line tool reporting results")]
 
+mod ondo;
 mod record;
 mod variational;
 
@@ -33,6 +35,9 @@ use nt_dex_aster::replay::replay_capture;
 const USAGE: &str = "usage:
   nt-dex-node import-capture <capture.jsonl> <catalog-dir>
   nt-dex-node record <catalog-dir> [--minutes N] [--rotate-secs N] (--all | SYMBOL...)
+  nt-dex-node record-ondo <catalog-dir> [--seconds N] [--depth[=N|full]] [--depth-for=SYMBOL:N|full] [--debug-frames] [SYMBOL...]
+  nt-dex-node import-ondo-trades <catalog-dir> <markets.jsonl> <trades.jsonl> <SYMBOL> <YYYY-MM-DD>
+  nt-dex-node replay-ondo <catalog-dir>
   nt-dex-node record-variational <catalog-dir> [--minutes N] [--debug-frames] [--rest] [SYMBOL...]
   nt-dex-node replay-variational <catalog-dir> [YYYY-MM-DD]
   nt-dex-node summary <catalog-dir>";
@@ -235,6 +240,16 @@ async fn main() -> anyhow::Result<()> {
     match args.as_slice() {
         ["import-capture", capture, catalog_dir] => import_capture(capture, catalog_dir),
         ["summary", catalog_dir] => summary(catalog_dir),
+        ["record-ondo", catalog_dir, args @ ..] => ondo::record(catalog_dir, args).await,
+        [
+            "import-ondo-trades",
+            catalog_dir,
+            metadata,
+            trades,
+            symbol,
+            day,
+        ] => ondo::import_trades(catalog_dir, metadata, trades, symbol, day),
+        ["replay-ondo", catalog_dir] => ondo::replay(catalog_dir),
         ["record-variational", catalog_dir, rest @ ..] => {
             variational::record(catalog_dir, rest).await
         }

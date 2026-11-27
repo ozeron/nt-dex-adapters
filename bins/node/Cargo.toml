@@ -11,6 +11,7 @@ log = "0.4"
 nautilus-backtest.workspace = true
 nautilus-common.workspace = true
 nautilus-core.workspace = true
+nautilus-execution.workspace = true
 nautilus-binance.workspace = true
 nautilus-hyperliquid.workspace = true
 nautilus-lighter.workspace = true
@@ -18,6 +19,10 @@ nautilus-live = { workspace = true, features = ["streaming"] }
 nautilus-model.workspace = true
 nautilus-persistence.workspace = true
 nt-dex-aster = { path = "../../crates/aster" }
+nt-dex-ondo-perps = { path = "../../crates/ondo-perps" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
 nt-dex-variational = { path = "../../crates/variational" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
