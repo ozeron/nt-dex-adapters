@@ -4564,16 +4564,42 @@ dependencies = [
  "nautilus-binance",
  "nautilus-common",
  "nautilus-core",
+ "nautilus-execution",
  "nautilus-hyperliquid",
  "nautilus-lighter",
  "nautilus-live",
  "nautilus-model",
  "nautilus-persistence",
  "nt-dex-aster",
+ "nt-dex-ondo-perps",
  "nt-dex-variational",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "url",
+]
+
+[[package]]
+name = "nt-dex-ondo-perps"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "nautilus-network",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
 ]
 
 [[package]]
