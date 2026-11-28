@@ -1,0 +1,1 @@
+{"source": "wss://mds.qfex.com", "channel": "trade", "ts_recv_ns": 1795892602253220000, "raw": "{\"sequence\":8099,\"type\":\"trade\",\"trade_id\":\"08e87e47-6ed5-57cb-8610-077802883875\",\"time\":\"2026-11-28T19:03:22.276974306Z\",\"symbol\":\"AAPL-USD\",\"size\":\"1.169\",\"price\":\"358.52\",\"side\":\"BUY\",\"execution_type\":\"NEW\"}"}
