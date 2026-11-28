@@ -14,6 +14,7 @@
 #![expect(clippy::print_stdout, reason = "command-line tool reporting results")]
 
 mod ondo;
+mod qfex;
 mod record;
 mod variational;
 
@@ -35,6 +36,9 @@ use nt_dex_aster::replay::replay_capture;
 const USAGE: &str = "usage:
   nt-dex-node import-capture <capture.jsonl> <catalog-dir>
   nt-dex-node record <catalog-dir> [--minutes N] [--rotate-secs N] (--all | SYMBOL...)
+  nt-dex-node record-qfex <catalog-dir> [--seconds N] [--debug-frames] [SYMBOL...]
+  nt-dex-node qfex-book <SYMBOL> [DEPTH]
+  nt-dex-node replay-qfex <catalog-dir>
   nt-dex-node record-ondo <catalog-dir> [--seconds N] [--depth[=N|full]] [--depth-for=SYMBOL:N|full] [--debug-frames] [SYMBOL...]
   nt-dex-node import-ondo-trades <catalog-dir> <markets.jsonl> <trades.jsonl> <SYMBOL> <YYYY-MM-DD>
   nt-dex-node replay-ondo <catalog-dir>
@@ -82,6 +86,7 @@ struct Tally {
     mark: usize,
     index: usize,
     funding: usize,
+    bars: usize,
     first: Option<UnixNanos>,
     last: Option<UnixNanos>,
 }
@@ -121,6 +126,7 @@ fn summary(catalog_dir: &str) -> anyhow::Result<()> {
     let mark = catalog.query::<MarkPriceUpdate>(None, None, None, None, None, true)?;
     let index = catalog.query::<IndexPriceUpdate>(None, None, None, None, None, true)?;
     let funding = catalog.funding_rates(None, None, None)?;
+    let bars = catalog.bars(None, None, None)?;
 
     println!("instruments: {}", instruments.len());
     println!("order book deltas: {}", deltas.len());
@@ -129,6 +135,7 @@ fn summary(catalog_dir: &str) -> anyhow::Result<()> {
     println!("mark prices: {}", mark.len());
     println!("index prices: {}", index.len());
     println!("funding rates: {}", funding.len());
+    println!("bars: {}", bars.len());
 
     let mut tallies: BTreeMap<InstrumentId, Tally> = BTreeMap::new();
     macro_rules! tally {
@@ -146,6 +153,11 @@ fn summary(catalog_dir: &str) -> anyhow::Result<()> {
     tally!(mark, mark);
     tally!(index, index);
     tally!(funding, funding);
+    for bar in &bars {
+        let tally = tallies.entry(bar.bar_type.instrument_id()).or_default();
+        tally.bars = tally.bars.saturating_add(1);
+        tally.see(bar.ts_event);
+    }
 
     let known: std::collections::BTreeSet<InstrumentId> =
         instruments.iter().map(Instrument::id).collect();
@@ -155,13 +167,14 @@ fn summary(catalog_dir: &str) -> anyhow::Result<()> {
             _ => String::new(),
         };
         println!(
-            "  {id}: {} deltas, {} trades, {} quotes, {} mark, {} index, {} funding, {range}{}",
+            "  {id}: {} deltas, {} trades, {} quotes, {} mark, {} index, {} funding, {} bars, {range}{}",
             tally.deltas,
             tally.trades,
             tally.quotes,
             tally.mark,
             tally.index,
             tally.funding,
+            tally.bars,
             if known.contains(id) {
                 ""
             } else {
@@ -240,6 +253,10 @@ async fn main() -> anyhow::Result<()> {
     match args.as_slice() {
         ["import-capture", capture, catalog_dir] => import_capture(capture, catalog_dir),
         ["summary", catalog_dir] => summary(catalog_dir),
+        ["qfex-book", symbol] => qfex::book(symbol, None).await,
+        ["qfex-book", symbol, depth] => qfex::book(symbol, Some(depth.parse()?)).await,
+        ["record-qfex", dir, args @ ..] => qfex::record(dir, args).await,
+        ["replay-qfex", dir] => ondo::replay_venue(dir, nt_dex_qfex::QFEX),
         ["record-ondo", catalog_dir, args @ ..] => ondo::record(catalog_dir, args).await,
         [
             "import-ondo-trades",

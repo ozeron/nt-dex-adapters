@@ -1,0 +1,1 @@
+{"raw": "{\"sequence\":1,\"type\":\"trade\",\"trade_id\":\"6ef8baff-3d62-53f7-8629-bd7a74f6e09e\",\"time\":\"2026-11-28T17:56:48.306446295Z\",\"symbol\":\"US500-USD\",\"size\":\"0.027\",\"price\":\"7281.9\",\"side\":\"BUY\",\"execution_type\":\"NEW\"}", "channel": "trade", "ts_recv_ns": 1795888608335672000, "source": "wss://mds.qfex.com"}

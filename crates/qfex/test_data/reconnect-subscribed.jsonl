@@ -1,0 +1,1 @@
+{"source": "wss://mds.qfex.com", "channel": "subscribed", "ts_recv_ns": 1795888553571466000, "raw": "{\"type\":\"subscribed\",\"channels\":[\"level2\",\"trade\"],\"symbols\":[\"AAPL-USD\"]}"}

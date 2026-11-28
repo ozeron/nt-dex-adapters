@@ -4572,6 +4572,7 @@ dependencies = [
  "nautilus-persistence",
  "nt-dex-aster",
  "nt-dex-ondo-perps",
+ "nt-dex-qfex",
  "nt-dex-variational",
  "serde",
  "serde_json",
@@ -4583,6 +4584,27 @@ dependencies = [
 
 [[package]]
 name = "nt-dex-ondo-perps"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "nautilus-network",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "nt-dex-qfex"
 version = "0.1.0"
 dependencies = [
  "anyhow",

@@ -196,7 +196,7 @@ struct ReplayRows {
 }
 
 #[derive(Debug)]
-struct Observer {
+pub(crate) struct Observer {
     core: DataActorCore,
     ids: Vec<InstrumentId>,
     depth: BTreeMap<InstrumentId, u16>,
@@ -207,6 +207,11 @@ struct Observer {
 nautilus_actor!(Observer);
 
 impl Observer {
+    pub(crate) fn recording(ids: Vec<InstrumentId>, limit: u16) -> Self {
+        let depth = ids.iter().map(|&id| (id, limit)).collect();
+        Self::new(ids, Arc::new(Observations::default()), depth, None)
+    }
+
     fn new(
         ids: Vec<InstrumentId>,
         counts: Arc<Observations>,
@@ -229,7 +234,7 @@ impl Observer {
 
 impl DataActor for Observer {
     fn on_start(&mut self) -> anyhow::Result<()> {
-        let client = Some(ClientId::new(ONDO_PERPS));
+        let client = self.ids.first().map(|id| ClientId::new(id.venue.as_str()));
         self.subscribe_trades(self.ids.clone(), client, None);
         self.subscribe_quotes(self.ids.clone(), client, None);
         let mut by_limit = BTreeMap::<_, Vec<_>>::new();
@@ -250,7 +255,7 @@ impl DataActor for Observer {
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
-        let client = Some(ClientId::new(ONDO_PERPS));
+        let client = self.ids.first().map(|id| ClientId::new(id.venue.as_str()));
         self.unsubscribe_trades(self.ids.clone(), client, None);
         self.unsubscribe_quotes(self.ids.clone(), client, None);
         if !self.depth.is_empty() {
@@ -271,7 +276,7 @@ impl DataActor for Observer {
                         && row.price.precision == trade.price.precision
                         && row.size.precision == trade.size.precision
                 }),
-                "Ondo replay trade differs: {trade:?}"
+                "replay trade differs: {trade:?}"
             );
         }
         self.counts.trades.record(trade.ts_init);
@@ -286,7 +291,7 @@ impl DataActor for Observer {
                         && row.bid_price.precision == quote.bid_price.precision
                         && row.bid_size.precision == quote.bid_size.precision
                 }),
-                "Ondo replay quote differs: {quote:?}"
+                "replay quote differs: {quote:?}"
             );
         }
         self.counts.quotes.record(quote.ts_init);
@@ -300,7 +305,7 @@ impl DataActor for Observer {
                     .books
                     .pop_front()
                     .is_some_and(|row| same_book(&row, book)),
-                "Ondo replay book differs for {}",
+                "replay book differs for {}",
                 book.instrument_id
             );
         }
@@ -327,7 +332,7 @@ fn same_book(left: &OrderBookDeltas, right: &OrderBookDeltas) -> bool {
         })
 }
 
-fn fresh_directory(name: &str) -> anyhow::Result<()> {
+pub(crate) fn fresh_directory(name: &str) -> anyhow::Result<()> {
     let path = Path::new(name);
     if let Some(parent) = path.parent().filter(|base| !base.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -528,7 +533,7 @@ fn check_books(rows: Vec<OrderBookDelta>) -> anyhow::Result<Vec<OrderBookDeltas>
         let batch = pending.entry(id).or_default();
         anyhow::ensure!(
             (row.action == BookAction::Clear) == batch.is_empty(),
-            "invalid Ondo snapshot boundary"
+            "invalid snapshot boundary"
         );
         batch.push(row);
         if row.flags & crate::F_LAST != 0 {
@@ -539,14 +544,14 @@ fn check_books(rows: Vec<OrderBookDelta>) -> anyhow::Result<Vec<OrderBookDeltas>
             book.apply_deltas(&deltas)?;
             anyhow::ensure!(
                 !matches!((book.best_bid_price(), book.best_ask_price()), (Some(bid), Some(ask)) if bid >= ask),
-                "crossed Ondo snapshot for {id}"
+                "crossed snapshot for {id}"
             );
             result.push(deltas);
         }
     }
     anyhow::ensure!(
         pending.values().all(Vec::is_empty),
-        "incomplete Ondo snapshot in catalog"
+        "incomplete snapshot in catalog"
     );
     Ok(result)
 }
@@ -683,19 +688,58 @@ pub(crate) fn import_trades(
 }
 
 pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
+    replay_venue(dir, ONDO_PERPS)
+}
+
+fn replay_engine(
+    venue: &str,
+    has_books: bool,
+    instruments: &[InstrumentAny],
+    data: Vec<Data>,
+) -> anyhow::Result<BacktestEngine> {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::builder().build())?;
+    engine.add_venue(
+        SimulatedVenueConfig::builder()
+            .venue(Venue::new(venue))
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(if has_books {
+                BookType::L2_MBP
+            } else {
+                BookType::L1_MBP
+            })
+            .starting_balances(vec![Money::new(1_000_000.0, Currency::USD())])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .trade_execution(false)
+            .build()?,
+    )?;
+    for instrument in instruments {
+        engine.add_instrument(instrument)?;
+    }
+    engine.add_data(data, None, true, true)?;
+    Ok(engine)
+}
+
+pub(crate) fn replay_venue(dir: &str, venue: &str) -> anyhow::Result<()> {
     let mut catalog = crate::open_catalog(dir);
     let trades = catalog.trade_ticks(None, None, None)?;
     let quotes = catalog.quote_ticks(None, None, None)?;
     let books = check_books(catalog.order_book_deltas(None, None, None)?)?;
+    let reference = if venue == nt_dex_qfex::QFEX {
+        crate::qfex::reference::read(&mut catalog)?
+    } else {
+        Vec::new()
+    };
     let ids = trades
         .iter()
         .map(|trade| trade.instrument_id)
         .chain(quotes.iter().map(|quote| quote.instrument_id))
         .chain(books.iter().map(|book| book.instrument_id))
+        .chain(reference.iter().map(Data::instrument_id))
         .collect::<BTreeSet<_>>();
     anyhow::ensure!(
-        !ids.is_empty() && ids.iter().all(|id| id.venue.as_str() == ONDO_PERPS),
-        "catalog has no Ondo data or mixes venues"
+        !ids.is_empty() && ids.iter().all(|id| id.venue.as_str() == venue),
+        "catalog has no {venue} data or mixes venues"
     );
     let instruments: Vec<_> = catalog
         .query_instruments(None)?
@@ -704,8 +748,12 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
         .collect();
     anyhow::ensure!(
         instruments.len() == ids.len(),
-        "missing Ondo instrument definitions"
+        "missing {venue} instrument definitions"
     );
+    let reference_actor = (!reference.is_empty()).then(|| {
+        crate::qfex::reference::ReferenceFeeds::replay(ids.iter().copied().collect(), &reference)
+    });
+    let reference_count = u64::try_from(reference.len())?;
     let data: Vec<_> = trades
         .iter()
         .copied()
@@ -717,34 +765,18 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
                 .cloned()
                 .map(|book| Data::BookDeltas(Box::new(book))),
         )
+        .chain(reference)
         .collect();
-    let mut engine = BacktestEngine::new(BacktestEngineConfig::builder().build())?;
-    engine.add_venue(
-        SimulatedVenueConfig::builder()
-            .venue(Venue::new(ONDO_PERPS))
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(if books.is_empty() {
-                BookType::L1_MBP
-            } else {
-                BookType::L2_MBP
-            })
-            .starting_balances(vec![Money::new(1_000_000.0, Currency::USD())])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .trade_execution(false)
-            .build()?,
-    )?;
-    for instrument in &instruments {
-        engine.add_instrument(instrument)?;
-    }
-    engine.add_data(data, None, true, true)?;
+    let mut engine = replay_engine(venue, !books.is_empty(), &instruments, data)?;
     let counts = Arc::new(Observations::default());
     let wanted = (
         u64::try_from(trades.len())?,
         u64::try_from(quotes.len())?,
         u64::try_from(books.len())?,
     );
-    let depth = if let Some(recording) = RecordingDepth::read(dir)? {
+    let depth = if venue == ONDO_PERPS
+        && let Some(recording) = RecordingDepth::read(dir)?
+    {
         recording.check(&books)?;
         recording.subscriptions()
     } else {
@@ -760,7 +792,19 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
             books: books.into(),
         }),
     ))?;
+    let verified = if let Some((actor, verified)) = reference_actor {
+        engine.add_actor(actor)?;
+        Some(verified)
+    } else {
+        None
+    };
     engine.run(None, None, None, false)?;
+    if let Some(verified) = verified {
+        anyhow::ensure!(
+            verified.load(Ordering::Relaxed) == reference_count,
+            "missing QFEX reference deliveries"
+        );
+    }
     let delivered = (
         counts.trades.count(),
         counts.quotes.count(),
@@ -768,7 +812,7 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
     );
     anyhow::ensure!(
         delivered == wanted,
-        "Ondo replay delivered {delivered:?}, expected {wanted:?}"
+        "{venue} replay delivered {delivered:?}, expected {wanted:?}"
     );
     log::info!(
         "Replayed {} trades, {} quotes and {} snapshots through the backtest",
