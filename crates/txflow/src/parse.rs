@@ -93,7 +93,8 @@ pub fn instruments(
     received: UnixNanos,
 ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<TickSpec>)> {
     let meta: PerpMeta = info_data(body)?;
-    let mut seen = HashSet::new();
+    let mut indexes = HashSet::new();
+    let mut ids = HashSet::new();
     let mut out = Vec::new();
     let mut specs = Vec::new();
     for row in meta.universe {
@@ -102,7 +103,7 @@ pub fn instruments(
         }
         let id = instrument_id(&row.name)?;
         anyhow::ensure!(
-            seen.insert(row.index) && seen.len() == specs.len().saturating_add(1),
+            indexes.insert(row.index) && ids.insert(id),
             "duplicate TxFlow listing {id}"
         );
         anyhow::ensure!(
@@ -591,6 +592,20 @@ mod tests {
         };
         assert_eq!(doge.size_increment.to_string(), "10");
         assert_eq!(doge.price_increment.to_string(), "0.00001");
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_names_cannot_alias_two_wire_indexes() -> anyhow::Result<()> {
+        let row: Capture = serde_json::from_str(include_str!("../test_data/perpMeta.jsonl"))?;
+        let mut meta: serde_json::Value = serde_json::from_str(&row.raw)?;
+        let rows = meta["data"]["universe"]
+            .as_array_mut()
+            .context("universe")?;
+        let mut duplicate = rows.first().context("missing market")?.clone();
+        duplicate["index"] = serde_json::json!(9999);
+        rows.push(duplicate);
+        assert!(instruments(&serde_json::to_vec(&meta)?, row.ts_recv_ns).is_err());
         Ok(())
     }
 
