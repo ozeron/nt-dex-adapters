@@ -90,6 +90,64 @@ impl TxflowHttpClient {
                 "coin": spec.index.to_string(), "interval": "1m",
                 "startTime": start_ms, "endTime": end_ms}}))
             .await?;
-        parse::candles(&body)
+        minute_page(&body, &spec.index.to_string(), start_ms, end_ms)
+    }
+}
+
+fn minute_page(
+    body: &[u8],
+    coin: &str,
+    start_ms: u64,
+    end_ms: u64,
+) -> anyhow::Result<Vec<CandleStat>> {
+    let mut bars = parse::candles(body)?;
+    bars.sort_unstable_by_key(|bar| bar.open_ms);
+    let mut expected = start_ms;
+    for bar in &bars {
+        anyhow::ensure!(
+            bar.coin == coin
+                && bar.interval == "1m"
+                && bar.open_ms == expected
+                && bar.close_ms.checked_add(1) == expected.checked_add(60_000)
+                && !bar.volume.is_sign_negative(),
+            "invalid or missing TxFlow candle for {coin} at {expected}"
+        );
+        expected = expected
+            .checked_add(60_000)
+            .context("TxFlow candle time overflow")?;
+    }
+    anyhow::ensure!(
+        expected == end_ms,
+        "incomplete TxFlow candle coverage for {coin} from {start_ms} to {end_ms}"
+    );
+    Ok(bars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minute_page_requires_one_matching_bar_for_every_minute() -> anyhow::Result<()> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/rest-candleSnapshot.jsonl"))?;
+        let mut reply: serde_json::Value =
+            serde_json::from_str(fixture["raw"].as_str().context("raw")?)?;
+        let (start, end) = (1_795_977_720_000, 1_795_978_020_000);
+        let bytes = serde_json::to_vec(&reply)?;
+        assert_eq!(minute_page(&bytes, "1", start, end)?.len(), 5);
+        assert!(minute_page(&bytes, "2", start, end).is_err());
+        for (key, value) in [
+            ("i", json!("5m")),
+            ("T", json!(start)),
+            ("t", json!(start + 60_000)),
+        ] {
+            let mut bad = reply.clone();
+            bad["data"][0][key] = value;
+            assert!(minute_page(&serde_json::to_vec(&bad)?, "1", start, end).is_err());
+        }
+        reply["data"].as_array_mut().context("candle array")?.pop();
+        assert!(minute_page(&serde_json::to_vec(&reply)?, "1", start, end).is_err());
+        Ok(())
     }
 }

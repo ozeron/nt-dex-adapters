@@ -503,6 +503,8 @@ pub fn rest_book(body: &[u8], spec: TickSpec, depth: Option<usize>) -> anyhow::R
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandleStat {
+    pub coin: String,
+    pub interval: String,
     pub open_ms: u64,
     pub close_ms: u64,
     pub trades: u64,
@@ -511,6 +513,8 @@ pub struct CandleStat {
 
 #[derive(Deserialize)]
 struct WireCandle {
+    s: String,
+    i: String,
     t: u64,
     #[serde(rename = "T")]
     close: u64,
@@ -523,6 +527,8 @@ pub fn candles(body: &[u8]) -> anyhow::Result<Vec<CandleStat>> {
     rows.into_iter()
         .map(|row| {
             Ok(CandleStat {
+                coin: row.s,
+                interval: row.i,
                 open_ms: row.t,
                 close_ms: row.close,
                 trades: row.n,

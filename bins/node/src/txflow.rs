@@ -512,7 +512,9 @@ pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
             (0_u64, 0_u64, Decimal::ZERO, Decimal::ZERO, Vec::new());
         for minute in full.clone() {
             let mine = minutes.get(&minute).copied().unwrap_or_default();
-            let theirs = venue.get(&minute).copied().unwrap_or_default();
+            let theirs = *venue
+                .get(&minute)
+                .with_context(|| format!("missing venue candle for {id} at minute {minute}"))?;
             ours_n = ours_n.saturating_add(mine.0);
             venue_n = venue_n.saturating_add(theirs.0);
             ours_v = ours_v.checked_add(mine.1).context("volume overflow")?;
