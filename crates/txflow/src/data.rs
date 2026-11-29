@@ -19,9 +19,7 @@ use nautilus_common::{
         },
     },
 };
-use nautilus_core::{
-    UUID4, UnixNanos, datetime::datetime_to_unix_nanos, time::get_atomic_clock_realtime,
-};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
@@ -145,10 +143,15 @@ impl TxflowDataClient {
     fn definitions(
         &self,
         request_id: UUID4,
+        historical: bool,
         response: impl FnOnce(Vec<InstrumentAny>, UnixNanos) -> anyhow::Result<DataResponse>
         + Send
         + 'static,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !historical,
+            "TxFlow perpMeta serves current definitions only; historical instrument requests are unsupported"
+        );
         let specs = self.specs.clone();
         let cancel = self.session()?.cancel.clone();
         self.response(request_id, move |http| async move {
@@ -325,39 +328,47 @@ impl DataClient for TxflowDataClient {
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
         let client = request.client_id.unwrap_or(self.client_id);
-        self.definitions(request.request_id, move |instruments, received| {
-            Ok(DataResponse::Instruments(InstrumentsResponse::new(
-                request.request_id,
-                client,
-                venue(),
-                instruments,
-                datetime_to_unix_nanos(request.start),
-                datetime_to_unix_nanos(request.end),
-                received,
-                request.params,
-            )))
-        })
+        self.definitions(
+            request.request_id,
+            request.start.is_some() || request.end.is_some(),
+            move |instruments, received| {
+                Ok(DataResponse::Instruments(InstrumentsResponse::new(
+                    request.request_id,
+                    client,
+                    venue(),
+                    instruments,
+                    None,
+                    None,
+                    received,
+                    request.params,
+                )))
+            },
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
         let id = request.single_instrument_id()?;
         let client = request.client_id.unwrap_or(self.client_id);
-        self.definitions(request.request_id, move |instruments, received| {
-            let instrument = instruments
-                .into_iter()
-                .find(|item| item.id() == id)
-                .with_context(|| format!("unknown TxFlow instrument {id}"))?;
-            Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                request.request_id,
-                client,
-                id,
-                instrument,
-                datetime_to_unix_nanos(request.start),
-                datetime_to_unix_nanos(request.end),
-                received,
-                request.params,
-            ))))
-        })
+        self.definitions(
+            request.request_id,
+            request.start.is_some() || request.end.is_some(),
+            move |instruments, received| {
+                let instrument = instruments
+                    .into_iter()
+                    .find(|item| item.id() == id)
+                    .with_context(|| format!("unknown TxFlow instrument {id}"))?;
+                Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                    request.request_id,
+                    client,
+                    id,
+                    instrument,
+                    None,
+                    None,
+                    received,
+                    request.params,
+                ))))
+            },
+        )
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {

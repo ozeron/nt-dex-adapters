@@ -97,3 +97,42 @@ async fn explicit_reconnect_restores_trade_subscription() -> anyhow::Result<()> 
     ws_task.await??;
     Ok(())
 }
+
+#[test]
+fn historical_definition_requests_explain_the_venue_limit() -> anyhow::Result<()> {
+    use nautilus_common::messages::data::{RequestInstrument, RequestInstruments};
+    use nautilus_core::UnixNanos;
+    let (sender, _events) = mpsc::unbounded_channel();
+    replace_data_event_sender(EventSender::from(sender));
+    let client_id = ClientId::from("TXFLOW");
+    let client = TxflowDataClient::new(client_id, &TxflowDataClientConfig::default())?;
+    let end = Some(UnixNanos::from(1).to_datetime_utc());
+    let one = client.request_instrument(RequestInstrument::new(
+        instrument_id("BTC-USDC")?,
+        None,
+        end,
+        Some(client_id),
+        UUID4::new(),
+        0.into(),
+        None,
+    ));
+    let all = client.request_instruments(RequestInstruments::new(
+        None,
+        end,
+        Some(client_id),
+        None,
+        UUID4::new(),
+        0.into(),
+        None,
+    ));
+    for result in [one, all] {
+        assert!(
+            result
+                .err()
+                .context("accepted historical request")?
+                .to_string()
+                .contains("historical")
+        );
+    }
+    Ok(())
+}
