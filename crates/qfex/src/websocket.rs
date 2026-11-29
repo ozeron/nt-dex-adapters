@@ -1,5 +1,8 @@
 //! Public MDS. All data channels share the connection sequence.
 //! Each level2 pulse replaces the displayed book, including after reconnect.
+//! A payload that does not fit its instrument (for example a size off the declared lot)
+//! is quarantined with its raw frame and the socket stays up; transport, sequence and
+//! subscription failures still reconnect.
 mod handover;
 
 use std::{
@@ -276,9 +279,31 @@ impl Stream {
             .get(frame.symbol.context("missing QFEX symbol")?)
             .context("unknown QFEX symbol")?;
         let key = (channel, spec.id);
-        let Some(limit) = demand.get(&key) else {
+        let Some(&limit) = demand.get(&key) else {
             return Ok(None);
         };
+        match Self::payload(text, channel, spec, limit, received, health) {
+            Ok(data) => Ok(data),
+            Err(error) => {
+                log::warn!(
+                    "QFEX {} {} message quarantined: {error:#}; raw={text}",
+                    channel.wire(),
+                    spec.id
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    fn payload(
+        text: &str,
+        channel: Channel,
+        spec: TickSpec,
+        limit: Option<u16>,
+        received: nautilus_core::UnixNanos,
+        health: &mut SubscriptionHealth,
+    ) -> anyhow::Result<Option<Data>> {
+        let key = (channel, spec.id);
         let data = match channel {
             Channel::Trades => {
                 Data::Trade(serde_json::from_str::<WireTrade>(text)?.tick(spec, received)?)
@@ -490,6 +515,62 @@ mod tests {
             };
             assert_eq!(tick.trade_id.as_str(), expected);
         }
+        cancel.cancel();
+        task.await?;
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn misfit_payload_is_quarantined_on_the_same_socket() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url_ws = format!("ws://{}", listener.local_addr()?);
+        let spec = TickSpec {
+            id: crate::instrument_id("INTC-USD")?,
+            tick: "0.01".parse().map_err(anyhow::Error::msg)?,
+            lot: "0.01".parse().map_err(anyhow::Error::msg)?,
+        };
+        let trade = |seq, id, size| {
+            Message::text(
+                json!({"sequence":seq,"type":"trade","trade_id":id,
+            "symbol":"INTC-USD","time":"2026-11-28T00:00:00Z","size":size,"price":"35.10",
+            "side":"BUY","execution_type":"NEW"})
+                .to_string(),
+            )
+        };
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            let mut socket = accept_async(tcp).await?;
+            socket.next().await.context("missing subscribe")??;
+            socket
+                .send(Message::text(
+                    r#"{"type":"subscribed","channels":["trade"],"symbols":["INTC-USD"]}"#,
+                ))
+                .await?;
+            socket.send(trade(1, "off-lot", "20.872")).await?;
+            socket.send(trade(2, "valid", "20.87")).await?;
+            while let Some(Ok(_)) = socket.next().await {}
+            anyhow::Ok(())
+        });
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let stream = Stream {
+            config: QfexDataClientConfig {
+                url_ws,
+                ..Default::default()
+            },
+            instruments: HashMap::from([("INTC-USD".to_owned(), spec)]),
+            sender: EventSender::from(tx),
+            cancel: cancel.clone(),
+        };
+        let (_demand, rx) = watch::channel(Demand::from([((Channel::Trades, spec.id), None)]));
+        let task = tokio::spawn(stream.connect_and_run(rx).await?);
+        let Some(DataEvent::Data(Data::Trade(tick))) =
+            timeout(Duration::from_secs(5), events.recv()).await?
+        else {
+            anyhow::bail!("missing valid trade after quarantined one");
+        };
+        assert_eq!(tick.trade_id.as_str(), "valid");
         cancel.cancel();
         task.await?;
         server.await??;

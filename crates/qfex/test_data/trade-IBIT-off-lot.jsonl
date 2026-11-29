@@ -1,0 +1,1 @@
+{"raw": "{\"sequence\":120027,\"type\":\"trade\",\"trade_id\":\"a1462d52-87fa-4b0f-8527-c0cf5329f41e\",\"time\":\"2026-11-29T08:25:08.929466593Z\",\"symbol\":\"IBIT-USD\",\"size\":\"28.399\",\"price\":\"33.23\",\"side\":\"SELL\",\"execution_type\":\"NEW\"}", "channel": "trade", "ts_recv_ns": 1795940708874967000, "source": "wss://mds.qfex.com"}
