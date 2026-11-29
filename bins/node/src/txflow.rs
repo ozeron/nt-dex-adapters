@@ -14,7 +14,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -61,6 +61,7 @@ struct Feeds {
     ids: Vec<InstrumentId>,
     expected: Option<Expected>,
     delivered: Arc<AtomicU64>,
+    mismatch: Arc<AtomicBool>,
 }
 
 nautilus_actor!(Feeds);
@@ -76,11 +77,20 @@ impl Feeds {
             ids,
             expected,
             delivered: Arc::default(),
+            mismatch: Arc::default(),
         }
     }
 
     fn check(&mut self, actual: &Data) -> anyhow::Result<()> {
+        if let Err(error) = self.compare(actual) {
+            self.mismatch.store(true, Ordering::Relaxed);
+            return Err(error);
+        }
         self.delivered.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn compare(&mut self, actual: &Data) -> anyhow::Result<()> {
         let Some(expected) = &mut self.expected else {
             return Ok(());
         };
@@ -396,11 +406,12 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
     let mut engine = replay_engine(&instruments, data)?;
     let feeds = Feeds::new(ids.iter().copied().collect(), Some(expected));
     let delivered = Arc::clone(&feeds.delivered);
+    let mismatch = Arc::clone(&feeds.mismatch);
     engine.add_actor(feeds)?;
     engine.run(None, None, None, false)?;
     let delivered = delivered.load(Ordering::Relaxed);
     anyhow::ensure!(
-        delivered == total,
+        !mismatch.load(Ordering::Relaxed) && delivered == total,
         "TxFlow replay delivered {delivered} of {total} catalog rows"
     );
     for ((id, kind), count) in &counts {
@@ -512,6 +523,22 @@ mod tests {
         enums::OrderSide,
         types::{Price, Quantity},
     };
+
+    #[test]
+    fn unexpected_callback_cannot_satisfy_replay_total() -> anyhow::Result<()> {
+        let id = instrument_id("BTC-USDC")?;
+        let mut feeds = Feeds::new(vec![id], Some(Expected::new()));
+        let unexpected = Data::MarkPrice(MarkPriceUpdate::new(
+            id,
+            Price::from("1"),
+            1.into(),
+            2.into(),
+        ));
+        assert!(feeds.check(&unexpected).is_err());
+        assert_eq!(feeds.delivered.load(Ordering::Relaxed), 0);
+        assert!(feeds.mismatch.load(Ordering::Relaxed));
+        Ok(())
+    }
 
     #[test]
     fn replay_rejects_changed_book_side_and_precision() -> anyhow::Result<()> {
