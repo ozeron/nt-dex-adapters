@@ -291,6 +291,16 @@ fn check_books(
     for row in rows {
         let id = row.instrument_id;
         let batch = pending.entry(id).or_default();
+        if let Some(first) = batch.first() {
+            anyhow::ensure!(
+                row.sequence == first.sequence
+                    && row.ts_event == first.ts_event
+                    && row.ts_init == first.ts_init
+                    && row.action != BookAction::Clear,
+                "incomplete book batch for {id} before sequence {}",
+                row.sequence
+            );
+        }
         batch.push(row);
         if row.flags & crate::F_LAST == 0 {
             continue;
@@ -599,6 +609,18 @@ mod tests {
         assert!(feeds.check(&unexpected).is_err());
         assert_eq!(feeds.delivered.load(Ordering::Relaxed), 0);
         assert!(feeds.mismatch.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_last_flag_cannot_join_two_book_events() -> anyhow::Result<()> {
+        let id = instrument_id("BTC-USDC")?;
+        let first = OrderBookDelta::clear(id, 10, 100.into(), 101.into());
+        let mut second = OrderBookDelta::clear(id, 11, 102.into(), 103.into());
+        second.flags |= crate::F_LAST;
+        let mut partial = first;
+        partial.flags &= !crate::F_LAST;
+        assert!(check_books(vec![partial, second]).is_err());
         Ok(())
     }
 
