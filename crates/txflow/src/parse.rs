@@ -33,7 +33,7 @@ use nautilus_model::{
     types::{Currency, Price, Quantity, fixed::FIXED_PRECISION},
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 
 use crate::common::{instrument_id, millis, price, size};
 
@@ -55,7 +55,7 @@ struct Envelope<T> {
     data: Option<T>,
 }
 
-pub fn info_data<T: DeserializeOwned>(body: &[u8]) -> anyhow::Result<T> {
+pub fn info_data<'a, T: Deserialize<'a>>(body: &'a [u8]) -> anyhow::Result<T> {
     let envelope: Envelope<T> = serde_json::from_slice(body).context("invalid TxFlow /info")?;
     anyhow::ensure!(
         envelope.success && envelope.code == 0,
@@ -475,20 +475,20 @@ impl WireCtxData<'_> {
 
 #[derive(Debug, Deserialize)]
 struct RestBook<'a> {
+    coin: &'a str,
     time: u64,
     #[serde(borrow)]
     levels: [Vec<Level<'a>>; 2],
 }
 
 pub fn rest_book(body: &[u8], spec: TickSpec, depth: Option<usize>) -> anyhow::Result<OrderBook> {
-    let envelope: serde_json::Value = serde_json::from_slice(body)?;
-    let data = envelope.get("data").context("TxFlow l2Book without data")?;
+    let mut book: RestBook = info_data(body)?;
     anyhow::ensure!(
-        envelope.get("success").and_then(serde_json::Value::as_bool) == Some(true),
-        "TxFlow l2Book error: {envelope}"
+        book.coin == spec.id.symbol.as_str() || book.coin.parse().ok() == Some(spec.index),
+        "wrong TxFlow REST book {} for {}",
+        book.coin,
+        spec.id
     );
-    let text = data.to_string();
-    let mut book: RestBook = serde_json::from_str(&text)?;
     if let Some(depth) = depth {
         for side in &mut book.levels {
             side.truncate(depth);
@@ -839,6 +839,20 @@ mod tests {
                 .deltas(spec, 0.into())?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rest_book_requires_the_requested_market_and_success_code() -> anyhow::Result<()> {
+        let spec = btc_spec()?;
+        let row: Capture = serde_json::from_str(include_str!("../test_data/rest-l2Book.jsonl"))?;
+        let mut reply: serde_json::Value = serde_json::from_str(&row.raw)?;
+        reply["data"]["coin"] = serde_json::json!("ETH-USDC");
+        assert!(rest_book(&serde_json::to_vec(&reply)?, spec, None).is_err());
+        reply["data"]["coin"] = serde_json::json!("1");
+        assert!(rest_book(&serde_json::to_vec(&reply)?, spec, None).is_ok());
+        reply["code"] = serde_json::json!(1);
+        assert!(rest_book(&serde_json::to_vec(&reply)?, spec, None).is_err());
         Ok(())
     }
 
