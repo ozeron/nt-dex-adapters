@@ -1,5 +1,5 @@
 //! Public `TxFlow` node stream on `/ws`. The node never acknowledges a subscription, so health comes from
-//! JSON ping/PONG and from each book's own frames. `l2BookDepth` sequences are contiguous per
+//! JSON ping/PONG and from each book's own frames. `l2BookDepth` sequences increase per
 //! instrument within one connection only; a delta whose `prevSeq` is not the last published `seq`
 //! marks the book unsynced, drops further deltas, and resubscribes, which makes the node send a
 //! fresh snapshot at once. A book silent for `stale_book_secs` is resubscribed the same way.
@@ -358,9 +358,7 @@ impl Stream {
         if !depth.is_snapshot() {
             match book.last_seq {
                 None => return Ok(Vec::new()),
-                Some(last)
-                    if depth.prev_seq != Some(last) || last.checked_add(1) != Some(depth.seq) =>
-                {
+                Some(last) if depth.prev_seq != Some(last) || depth.seq <= last => {
                     log::warn!(
                         "TxFlow book gap for {}: last seq {last}, frame prevSeq {:?} seq {}; resubscribing",
                         spec.id,
@@ -612,13 +610,13 @@ mod tests {
 
     #[tokio::test]
     async fn sequence_gap_resubscribes_and_restarts_from_snapshot() -> anyhow::Result<()> {
-        for previous in [11, 12] {
-            check_gap(previous).await?;
+        for (invalid, previous) in [(12, 13), (13, 13), (15, 14)] {
+            check_gap(invalid, previous).await?;
         }
         Ok(())
     }
 
-    async fn check_gap(previous: u64) -> anyhow::Result<()> {
+    async fn check_gap(invalid: u64, previous: u64) -> anyhow::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}", listener.local_addr()?);
         let server = tokio::spawn(async move {
@@ -630,8 +628,8 @@ mod tests {
                 json!({"method":"subscribe","type":"l2BookDepth","subscription":{"type":"l2BookDepth","coin":"1"}})
             );
             ws.send(depth("snapshot", 10, None, "60000.0")).await?;
-            ws.send(depth("delta", 11, Some(10), "60000.0")).await?;
-            ws.send(depth("delta", 13, Some(previous), "59999.0"))
+            ws.send(depth("delta", 13, Some(10), "60000.0")).await?;
+            ws.send(depth("delta", invalid, Some(previous), "59999.0"))
                 .await?;
             ws.send(depth("delta", 14, Some(13), "59998.0")).await?;
             let unsubscribe = next_text(&mut ws).await?;
@@ -676,7 +674,7 @@ mod tests {
             seen,
             vec![
                 (10, BookAction::Clear),
-                (11, BookAction::Update),
+                (13, BookAction::Update),
                 (15, BookAction::Clear)
             ]
         );
