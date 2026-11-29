@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::TxflowDataClientConfig,
-    parse::{TickSpec, WireAllCtxs, WireBbo, WireDepth, WireTrade},
+    parse::{TickSpec, WireBbo, WireCtx, WireDepth, WireTrade},
 };
 
 const RECENT_TRADES: usize = 65_536;
@@ -452,9 +452,21 @@ impl Stream {
         demand: &Demand,
         received: UnixNanos,
     ) -> anyhow::Result<Vec<Data>> {
-        let all: WireAllCtxs = serde_json::from_str(data)?;
+        #[derive(Deserialize)]
+        struct Contexts<'a> {
+            #[serde(borrow)]
+            ctxs: Vec<&'a RawValue>,
+        }
+        let all: Contexts = serde_json::from_str(data)?;
         let mut out = Vec::new();
-        for entry in &all.ctxs {
+        for raw in all.ctxs {
+            let entry: WireCtx = match serde_json::from_str(raw.get()) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    log::warn!("Invalid TxFlow market context: {error}");
+                    continue;
+                }
+            };
             let Ok(index) = entry.coin.parse::<u64>() else {
                 continue;
             };
@@ -462,26 +474,29 @@ impl Stream {
                 continue;
             };
             let id = spec.id;
-            let parsed = (|| -> anyhow::Result<()> {
-                if demand.contains(&(Channel::Mark, id))
-                    && let Some(mark) = entry.ctx.mark(id, received)?
-                {
-                    out.push(Data::MarkPrice(mark));
-                }
-                if demand.contains(&(Channel::Index, id))
-                    && let Some(index) = entry.ctx.index(id, received)?
-                {
-                    out.push(Data::IndexPrice(index));
-                }
-                if demand.contains(&(Channel::Funding, id))
-                    && let Some(rate) = entry.ctx.funding(id, received)?
-                {
-                    out.push(Data::FundingRate(rate));
-                }
-                Ok(())
-            })();
-            if let Err(error) = parsed {
-                log::warn!("TxFlow context for {id} quarantined: {error:#}");
+            let mut push = |update: anyhow::Result<Option<Data>>| match update {
+                Ok(Some(data)) => out.push(data),
+                Ok(None) => {}
+                Err(error) => log::warn!("TxFlow context for {id} quarantined: {error:#}"),
+            };
+            if demand.contains(&(Channel::Mark, id)) {
+                push(entry.ctx.mark(id, received).map(|v| v.map(Data::MarkPrice)));
+            }
+            if demand.contains(&(Channel::Index, id)) {
+                push(
+                    entry
+                        .ctx
+                        .index(id, received)
+                        .map(|v| v.map(Data::IndexPrice)),
+                );
+            }
+            if demand.contains(&(Channel::Funding, id)) {
+                push(
+                    entry
+                        .ctx
+                        .funding(id, received)
+                        .map(|v| v.map(Data::FundingRate)),
+                );
             }
         }
         Ok(out)
@@ -546,6 +561,25 @@ mod tests {
                 return Ok(value);
             }
         }
+    }
+
+    #[test]
+    fn bad_context_cannot_hide_other_markets_or_prices() -> anyhow::Result<()> {
+        let (sender, _events) = mpsc::unbounded_channel();
+        let (stream, _) = stream(String::new(), sender)?;
+        let id = btc()?.id;
+        let demand = Demand::from([
+            (Channel::Mark, id),
+            (Channel::Index, id),
+            (Channel::Funding, id),
+        ]);
+        let raw = r#"{"ctxs":[{"coin":"22","ctx":null},{"coin":"1","ctx":{"funding":"0.01","markPx":"bad","oraclePx":"2.0"}}]}"#;
+        let rows = stream.contexts(raw, &demand, 1.into())?;
+        assert!(matches!(
+            rows.as_slice(),
+            [Data::IndexPrice(_), Data::FundingRate(_)]
+        ));
+        Ok(())
     }
 
     #[test]
