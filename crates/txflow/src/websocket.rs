@@ -391,9 +391,10 @@ impl Stream {
                     .collect())
             }
             Err(error) => {
-                book.last_seq = None;
-                session.resync.insert(depth.id);
-                Err(error.context("book resynchronizing"))
+                if book.last_seq.take().is_some() {
+                    session.resync.insert(depth.id);
+                }
+                Err(error.context("waiting for a valid book snapshot"))
             }
         }
     }
@@ -615,6 +616,13 @@ mod tests {
             Vec::<Data>::new()
         );
         assert_eq!(session.books.get(&1).context("book")?.last_frame, start);
+        let invalid = r#"{"coin":"BTC-USDC","id":1,"type":"snapshot","seq":12,"prevSeq":null,"levels":[[{"px":"0","sz":"1","n":1}],[]],"time":11}"#;
+        assert!(
+            stream
+                .depth(invalid, &demand, &mut session, 0.into())
+                .is_err()
+        );
+        assert_eq!(session.resync, BTreeSet::new());
         Ok(())
     }
 
