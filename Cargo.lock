@@ -4554,6 +4554,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nt-dex-grvt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "nautilus-network",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "nt-dex-node"
 version = "0.1.0"
 dependencies = [
