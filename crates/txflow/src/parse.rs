@@ -9,8 +9,7 @@
 //!   instrument within one connection only. Busy deltas can lead the asks with a
 //!   `{"px":"0.0","sz":"0","n":0}` placeholder; it changes no level and is skipped.
 //! - `bbo` is `[bestBid, bestAsk]`; a null side yields no quote.
-//! - Node trade `tid` is a venue-wide counter shared by every instrument: it identifies a print
-//!   but cannot reveal a per-instrument gap.
+//! - Node trade IDs share a counter across instruments. REST can assign the same fill a different ID.
 //! - `allAssetCtxs` carries every market's context at one block about every three seconds.
 //!   `activeAssetCtx` is not used because the node serves only the last coin subscribed per socket.
 //!   `blockTime` stamps the event; without it the receive time is used.
