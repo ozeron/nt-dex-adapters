@@ -35,7 +35,7 @@ impl DataClientFactory for TxflowDataClientFactory {
             .downcast_ref::<TxflowDataClientConfig>()
             .context("expected TxflowDataClientConfig")?;
         Ok(Box::new(TxflowDataClient::new(
-            ClientId::from(name),
+            ClientId::new_checked(name)?,
             config,
         )?))
     }
@@ -46,5 +46,22 @@ impl DataClientFactory for TxflowDataClientFactory {
 
     fn config_type(&self) -> &'static str {
         "TxflowDataClientConfig"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_common::live::clock::LiveClock;
+
+    #[test]
+    fn invalid_factory_name_returns_an_error() {
+        let result = TxflowDataClientFactory.create(
+            "",
+            &TxflowDataClientConfig::default(),
+            CacheView::new(Rc::default()),
+            Rc::new(RefCell::new(LiveClock::new(None))),
+        );
+        assert!(result.is_err());
     }
 }
