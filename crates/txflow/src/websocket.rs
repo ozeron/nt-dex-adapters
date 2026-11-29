@@ -169,7 +169,7 @@ impl Stream {
             let mut socket = Some(first);
             let mut backoff = 1u64;
             let mut recent = RecentTrades::default();
-            loop {
+            while !self.sender.is_closed() {
                 let started = Instant::now();
                 let run = async {
                     let connection = match socket.take() {
@@ -263,6 +263,7 @@ impl Stream {
                         break;
                     }
                     _ = health.tick() => {
+                        if self.sender.is_closed() { return Ok(()); }
                         for (&index, book) in &mut session.books {
                             if book.last_frame.elapsed() >= stale {
                                 log::warn!("TxFlow book {index} silent for {}s; resubscribing", stale.as_secs());
@@ -285,7 +286,7 @@ impl Stream {
                         match message {
                             Message::Text(text) => {
                                 for data in self.frame(&text, &demand, &mut session, recent)? {
-                                    self.sender.send(DataEvent::Data(data)).map_err(|_| anyhow::anyhow!("TxFlow data receiver closed"))?;
+                                    if self.sender.send(DataEvent::Data(data)).is_err() { return Ok(()); }
                                 }
                             }
                             Message::Close(frame) => anyhow::bail!("TxFlow closed connection: {frame:?}"),
@@ -683,6 +684,30 @@ mod tests {
         cancel.cancel();
         task.await?;
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_the_event_sink_stops_a_quiet_stream() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            let mut ws = accept_async(tcp).await?;
+            while let Some(Ok(message)) = ws.next().await {
+                if message.is_text() {
+                    ws.send(Message::text(r#"{"method":"PONG"}"#)).await?;
+                }
+            }
+            anyhow::Ok(())
+        });
+        let (sender, events) = mpsc::unbounded_channel();
+        let (stream, _cancel) = stream(url, sender)?;
+        let (_demand, rx) = watch::channel(Demand::new());
+        let task = tokio::spawn(stream.connect_and_run(rx).await?);
+        drop(events);
+        timeout(Duration::from_secs(3), task).await??;
+        server.await??;
         Ok(())
     }
 
