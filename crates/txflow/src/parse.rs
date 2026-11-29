@@ -6,7 +6,8 @@
 //! - `basePrecision` is `10^-szDecimals`; a negative `szDecimals` (DOGE, PEPE) steps sizes in tens.
 //! - An `l2BookDepth` snapshot becomes Clear plus Adds; a delta becomes Update (`sz > 0`) or Delete
 //!   (`sz == 0`), and a delta that changed no level yields `None`. `seq` is contiguous per
-//!   instrument within one connection only.
+//!   instrument within one connection only. Busy deltas can lead the asks with a
+//!   `{"px":"0.0","sz":"0","n":0}` placeholder; it changes no level and is skipped.
 //! - `bbo` is `[bestBid, bestAsk]`; a null side yields no quote.
 //! - Node trade `tid` is a venue-wide counter shared by every instrument: it identifies a print
 //!   but cannot reveal a per-instrument gap.
@@ -212,6 +213,12 @@ fn ordered(
     for (side, rows) in [(OrderSide::Buy, &levels[0]), (OrderSide::Sell, &levels[1])] {
         let mut previous = None;
         for level in rows {
+            if zero_ok
+                && Decimal::from_str_exact(level.px)?.is_zero()
+                && Decimal::from_str_exact(level.sz)?.is_zero()
+            {
+                continue;
+            }
             let px = price(level.px, spec.tick)?;
             anyhow::ensure!(
                 previous.is_none_or(|old| if side == OrderSide::Buy {
@@ -759,6 +766,33 @@ mod tests {
         assert!(
             seqs[0] > seqs[1],
             "captured connections should not share a sequence: {seqs:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_price_placeholder_in_delta_is_skipped() -> anyhow::Result<()> {
+        let spec = btc_spec()?;
+        let row: Capture =
+            serde_json::from_str(include_str!("../test_data/delta-zero-price-ask.jsonl"))?;
+        let frame: Frame = serde_json::from_str(&row.raw)?;
+        let depth: WireDepth = serde_json::from_str(frame.data.get())?;
+        let placeholders = depth.levels[1]
+            .iter()
+            .filter(|l| l.px.trim_end_matches(['0', '.']).is_empty())
+            .count();
+        assert_eq!(placeholders, 1);
+        let batch = depth.deltas(spec, row.ts_recv_ns)?.context("empty delta")?;
+        assert_eq!(
+            batch.deltas.len(),
+            depth.levels[0].len() + depth.levels[1].len() - 1
+        );
+        assert!(batch.deltas.iter().all(|d| d.order.price.is_positive()));
+        let snapshot = r#"{"coin":"BTC-USDC","id":1,"time":1,"seq":2,"prevSeq":null,"type":"snapshot","levels":[[],[{"px":"0.0","sz":"0.0000","n":0}]]}"#;
+        assert!(
+            serde_json::from_str::<WireDepth>(snapshot)?
+                .deltas(spec, 0.into())
+                .is_err()
         );
         Ok(())
     }
