@@ -445,6 +445,10 @@ pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
             .checked_add(trade.size.as_decimal())
             .context("volume overflow")?;
     }
+    anyhow::ensure!(
+        !by_minute.is_empty(),
+        "no complete TxFlow market-minutes to compare"
+    );
     let config = TxflowDataClientConfig::default();
     let http = TxflowHttpClient::new(&config.url_http, config.io_timeout_secs)?;
     let (_, specs) = http.instruments().await?;
@@ -460,7 +464,8 @@ pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
         };
         let full = (first.saturating_add(1))..last;
         if full.is_empty() {
-            println!("  {id}: fewer than three minutes recorded; nothing to reconcile");
+            println!("  {id}: no complete minute to reconcile");
+            all_match = false;
             continue;
         }
         let stats = http
@@ -504,14 +509,11 @@ pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
             );
         }
     }
-    println!(
-        "{}",
-        if all_match {
-            "trade counts and volumes match the venue candles"
-        } else {
-            "trade counts or volumes differ from the venue candles"
-        }
+    anyhow::ensure!(
+        all_match,
+        "TxFlow trade reconciliation failed or had insufficient coverage"
     );
+    println!("trade counts and volumes match the venue candles");
     Ok(())
 }
 
@@ -523,6 +525,17 @@ mod tests {
         enums::OrderSide,
         types::{Price, Quantity},
     };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_recording_cannot_match_the_venue() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let error = reconcile(temp.path().to_str().context("catalog path")?)
+            .await
+            .err()
+            .context("empty recording passed")?;
+        assert!(error.to_string().contains("no complete"));
+        Ok(())
+    }
 
     #[test]
     fn unexpected_callback_cannot_satisfy_replay_total() -> anyhow::Result<()> {
