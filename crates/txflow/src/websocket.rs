@@ -1,0 +1,674 @@
+//! Public `TxFlow` node stream on `/ws`. The node never acknowledges a subscription, so health comes from
+//! JSON ping/PONG and from each book's own frames. `l2BookDepth` sequences are contiguous per
+//! instrument within one connection only; a delta whose `prevSeq` is not the last published `seq`
+//! marks the book unsynced, drops further deltas, and resubscribes, which makes the node send a
+//! fresh snapshot at once. A book silent for `stale_book_secs` is resubscribed the same way.
+//! Mark, index and funding share one `allAssetCtxs` subscription (every market, about every three
+//! seconds). Trades are de-duplicated by venue `tid` (last 65,536) across reconnects; trades sent during an
+//! outage are not replayed. A payload that does not fit its instrument is logged with its raw
+//! frame and dropped; transport failures, heartbeat loss and venue errors reconnect.
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    time::Duration,
+};
+
+use anyhow::Context;
+use futures_util::{SinkExt, StreamExt};
+use nautilus_common::{live::sender::EventSender, messages::DataEvent};
+use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_model::{data::Data, identifiers::InstrumentId};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue};
+use tokio::{
+    net::TcpStream,
+    sync::watch,
+    time::{Instant, interval, sleep, timeout},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    config::TxflowDataClientConfig,
+    parse::{TickSpec, WireAllCtxs, WireBbo, WireDepth, WireTrade},
+};
+
+const RECENT_TRADES: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Channel {
+    Trades,
+    Quotes,
+    Depth,
+    Mark,
+    Index,
+    Funding,
+}
+
+pub(crate) type Demand = BTreeSet<(Channel, InstrumentId)>;
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum Wire {
+    Trades(u64),
+    Bbo(u64),
+    Depth(u64),
+    AllCtxs,
+}
+
+impl Wire {
+    fn frame(self, method: &str) -> String {
+        let (kind, coin) = match self {
+            Self::Trades(index) => ("trades", Some(index)),
+            Self::Bbo(index) => ("bbo", Some(index)),
+            Self::Depth(index) => ("l2BookDepth", Some(index)),
+            Self::AllCtxs => ("allAssetCtxs", None),
+        };
+        let subscription = coin.map_or_else(
+            || json!({"type": kind}),
+            |coin| json!({"type": kind, "coin": coin.to_string()}),
+        );
+        json!({"method": method, "type": kind, "subscription": subscription}).to_string()
+    }
+}
+
+#[derive(Debug)]
+struct BookState {
+    last_seq: Option<u64>,
+    last_frame: Instant,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RecentTrades {
+    order: VecDeque<u64>,
+    seen: HashSet<u64>,
+}
+
+impl RecentTrades {
+    fn insert(&mut self, tid: u64) -> bool {
+        if !self.seen.insert(tid) {
+            return false;
+        }
+        self.order.push_back(tid);
+        if self.order.len() > RECENT_TRADES
+            && let Some(old) = self.order.pop_front()
+        {
+            self.seen.remove(&old);
+        }
+        true
+    }
+}
+
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    channel: Option<&'a str>,
+    method: Option<&'a str>,
+    #[serde(rename = "type")]
+    kind: Option<&'a str>,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
+}
+
+pub(crate) struct Stream {
+    pub config: TxflowDataClientConfig,
+    pub specs: HashMap<u64, TickSpec>,
+    pub sender: EventSender<DataEvent>,
+    pub cancel: CancellationToken,
+}
+
+struct Session {
+    books: HashMap<u64, BookState>,
+    resync: BTreeSet<u64>,
+    awaiting_pong: bool,
+}
+
+impl Stream {
+    async fn open(&self) -> anyhow::Result<Socket> {
+        let mut request = self.config.url_ws.as_str().into_client_request()?;
+        request.headers_mut().insert(
+            "user-agent",
+            HeaderValue::from_static(concat!("nt-dex-txflow/", env!("CARGO_PKG_VERSION"))),
+        );
+        Ok(timeout(
+            Duration::from_secs(self.config.io_timeout_secs),
+            connect_async(request),
+        )
+        .await??
+        .0)
+    }
+
+    fn wires(&self, demand: &Demand) -> BTreeSet<Wire> {
+        let index = |id: &InstrumentId| {
+            self.specs
+                .values()
+                .find(|spec| spec.id == *id)
+                .map(|spec| spec.index)
+        };
+        demand
+            .iter()
+            .filter_map(|(channel, id)| {
+                Some(match channel {
+                    Channel::Trades => Wire::Trades(index(id)?),
+                    Channel::Quotes => Wire::Bbo(index(id)?),
+                    Channel::Depth => Wire::Depth(index(id)?),
+                    Channel::Mark | Channel::Index | Channel::Funding => Wire::AllCtxs,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn connect_and_run(
+        self,
+        mut rx: watch::Receiver<Demand>,
+    ) -> anyhow::Result<impl Future<Output = ()> + Send> {
+        let first = self.open().await?;
+        Ok(async move {
+            let mut socket = Some(first);
+            let mut backoff = 1u64;
+            let mut recent = RecentTrades::default();
+            loop {
+                let started = Instant::now();
+                let run = async {
+                    let connection = match socket.take() {
+                        Some(s) => s,
+                        None => self.open().await?,
+                    };
+                    self.serve(connection, &mut rx, &mut recent).await
+                };
+                tokio::select! {
+                    () = self.cancel.cancelled() => break,
+                    result = run => match result {
+                        Ok(()) => break,
+                        Err(error) => log::warn!("TxFlow public feed interrupted: {error:#}"),
+                    }
+                }
+                if started.elapsed() >= Duration::from_secs(30) {
+                    backoff = 1;
+                }
+                tokio::select! {
+                    () = self.cancel.cancelled() => break,
+                    () = sleep(Duration::from_secs(backoff)) => {}
+                }
+                backoff = backoff.saturating_mul(2).min(30);
+            }
+        })
+    }
+
+    async fn send(&self, ws: &mut Socket, text: String) -> anyhow::Result<()> {
+        timeout(
+            Duration::from_secs(self.config.io_timeout_secs),
+            ws.send(Message::text(text)),
+        )
+        .await??;
+        Ok(())
+    }
+
+    async fn serve(
+        &self,
+        mut ws: Socket,
+        rx: &mut watch::Receiver<Demand>,
+        recent: &mut RecentTrades,
+    ) -> anyhow::Result<()> {
+        let stale = Duration::from_secs(self.config.stale_book_secs);
+        let pong_timeout = Duration::from_secs(self.config.pong_timeout_secs);
+        let mut subscribed = BTreeSet::new();
+        let mut session = Session {
+            books: HashMap::new(),
+            resync: BTreeSet::new(),
+            awaiting_pong: false,
+        };
+        let mut health = interval(Duration::from_secs(1));
+        let mut ping = interval(Duration::from_secs(self.config.heartbeat_secs));
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let deadline = sleep(pong_timeout);
+        tokio::pin!(deadline);
+        loop {
+            let demand = rx.borrow_and_update().clone();
+            let wanted = self.wires(&demand);
+            for &wire in subscribed.difference(&wanted) {
+                self.send(&mut ws, wire.frame("unsubscribe")).await?;
+                if let Wire::Depth(index) = wire {
+                    session.books.remove(&index);
+                }
+            }
+            for &wire in wanted.difference(&subscribed) {
+                self.send(&mut ws, wire.frame("subscribe")).await?;
+                if let Wire::Depth(index) = wire {
+                    session.books.insert(
+                        index,
+                        BookState {
+                            last_seq: None,
+                            last_frame: Instant::now(),
+                        },
+                    );
+                }
+            }
+            subscribed = wanted;
+            loop {
+                for index in std::mem::take(&mut session.resync) {
+                    let wire = Wire::Depth(index);
+                    if subscribed.contains(&wire) {
+                        self.send(&mut ws, wire.frame("unsubscribe")).await?;
+                        self.send(&mut ws, wire.frame("subscribe")).await?;
+                    }
+                }
+                tokio::select! {
+                    change = rx.changed() => {
+                        if change.is_err() {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    _ = health.tick() => {
+                        for (&index, book) in &mut session.books {
+                            if book.last_frame.elapsed() >= stale {
+                                log::warn!("TxFlow book {index} silent for {}s; resubscribing", stale.as_secs());
+                                book.last_seq = None;
+                                book.last_frame = Instant::now();
+                                session.resync.insert(index);
+                            }
+                        }
+                    }
+                    () = &mut deadline, if session.awaiting_pong => anyhow::bail!("TxFlow heartbeat timeout"),
+                    _ = ping.tick() => {
+                        self.send(&mut ws, r#"{"method":"ping"}"#.to_owned()).await?;
+                        if !session.awaiting_pong {
+                            deadline.as_mut().reset(Instant::now().checked_add(pong_timeout).context("invalid PONG deadline")?);
+                            session.awaiting_pong = true;
+                        }
+                    }
+                    incoming = ws.next() => {
+                        let message = incoming.context("TxFlow stream closed")??;
+                        match message {
+                            Message::Text(text) => {
+                                for data in self.frame(&text, &demand, &mut session, recent)? {
+                                    self.sender.send(DataEvent::Data(data)).map_err(|_| anyhow::anyhow!("TxFlow data receiver closed"))?;
+                                }
+                            }
+                            Message::Close(frame) => anyhow::bail!("TxFlow closed connection: {frame:?}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn spec(&self, index: u64) -> anyhow::Result<TickSpec> {
+        self.specs
+            .get(&index)
+            .copied()
+            .with_context(|| format!("unknown TxFlow instrument {index}"))
+    }
+
+    fn frame(
+        &self,
+        text: &str,
+        demand: &Demand,
+        session: &mut Session,
+        recent: &mut RecentTrades,
+    ) -> anyhow::Result<Vec<Data>> {
+        let received = get_atomic_clock_realtime().get_time_ns();
+        if self.config.debug_frames {
+            log::debug!("TxFlow raw: {text}");
+        }
+        let frame: Envelope = serde_json::from_str(text)?;
+        if frame.method == Some("PONG") {
+            session.awaiting_pong = false;
+            return Ok(Vec::new());
+        }
+        if frame.kind == Some("error") || frame.channel == Some("error") {
+            anyhow::bail!("TxFlow error frame: {text}");
+        }
+        let (Some(channel), Some(data)) = (frame.channel, frame.data) else {
+            return Ok(Vec::new());
+        };
+        let result = match channel {
+            "l2BookDepth" => self.depth(data.get(), demand, session, received),
+            "bbo" => self.bbo(data.get(), demand, received),
+            "trades" => self.trades(data.get(), demand, recent, received),
+            "allAssetCtxs" => self.contexts(data.get(), demand, received),
+            _ => Ok(Vec::new()),
+        };
+        result.or_else(|error| {
+            log::warn!("TxFlow {channel} message quarantined: {error:#}; raw={text}");
+            Ok(Vec::new())
+        })
+    }
+
+    fn depth(
+        &self,
+        data: &str,
+        demand: &Demand,
+        session: &mut Session,
+        received: UnixNanos,
+    ) -> anyhow::Result<Vec<Data>> {
+        let depth: WireDepth = serde_json::from_str(data)?;
+        let spec = self.spec(depth.id)?;
+        let Some(book) = session.books.get_mut(&depth.id) else {
+            return Ok(Vec::new());
+        };
+        if !demand.contains(&(Channel::Depth, spec.id)) {
+            return Ok(Vec::new());
+        }
+        book.last_frame = Instant::now();
+        if !depth.is_snapshot() {
+            match book.last_seq {
+                None => return Ok(Vec::new()),
+                Some(last) if depth.prev_seq != Some(last) => {
+                    log::warn!(
+                        "TxFlow book gap for {}: last seq {last}, frame prevSeq {:?} seq {}; resubscribing",
+                        spec.id,
+                        depth.prev_seq,
+                        depth.seq
+                    );
+                    book.last_seq = None;
+                    session.resync.insert(depth.id);
+                    return Ok(Vec::new());
+                }
+                Some(_) => {}
+            }
+        }
+        match depth.deltas(spec, received) {
+            Ok(batch) => {
+                book.last_seq = Some(depth.seq);
+                Ok(batch
+                    .map(|batch| Data::BookDeltas(Box::new(batch)))
+                    .into_iter()
+                    .collect())
+            }
+            Err(error) => {
+                book.last_seq = None;
+                session.resync.insert(depth.id);
+                Err(error.context("book resynchronizing"))
+            }
+        }
+    }
+
+    fn bbo(&self, data: &str, demand: &Demand, received: UnixNanos) -> anyhow::Result<Vec<Data>> {
+        let bbo: WireBbo = serde_json::from_str(data)?;
+        let spec = self.spec(bbo.coin.parse().context("non-numeric TxFlow bbo coin")?)?;
+        if !demand.contains(&(Channel::Quotes, spec.id)) {
+            return Ok(Vec::new());
+        }
+        Ok(bbo
+            .quote(spec, received)?
+            .map(Data::Quote)
+            .into_iter()
+            .collect())
+    }
+
+    fn trades(
+        &self,
+        data: &str,
+        demand: &Demand,
+        recent: &mut RecentTrades,
+        received: UnixNanos,
+    ) -> anyhow::Result<Vec<Data>> {
+        let rows: Vec<WireTrade> = serde_json::from_str(data)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let index = row
+                .instrument_id
+                .context("TxFlow trade without instrumentId")?;
+            let spec = self.spec(index)?;
+            if !demand.contains(&(Channel::Trades, spec.id)) {
+                continue;
+            }
+            match row.tick(spec, received) {
+                Ok(tick) if recent.insert(row.tid) => out.push(Data::Trade(tick)),
+                Ok(_) => {}
+                Err(error) => log::warn!(
+                    "TxFlow trade {} quarantined: {error:#}; row={row:?}",
+                    row.tid
+                ),
+            }
+        }
+        Ok(out)
+    }
+
+    fn contexts(
+        &self,
+        data: &str,
+        demand: &Demand,
+        received: UnixNanos,
+    ) -> anyhow::Result<Vec<Data>> {
+        let all: WireAllCtxs = serde_json::from_str(data)?;
+        let mut out = Vec::new();
+        for entry in &all.ctxs {
+            let Ok(index) = entry.coin.parse::<u64>() else {
+                continue;
+            };
+            let Some(spec) = self.specs.get(&index) else {
+                continue;
+            };
+            let id = spec.id;
+            let parsed = (|| -> anyhow::Result<()> {
+                if demand.contains(&(Channel::Mark, id))
+                    && let Some(mark) = entry.ctx.mark(id, received)?
+                {
+                    out.push(Data::MarkPrice(mark));
+                }
+                if demand.contains(&(Channel::Index, id))
+                    && let Some(index) = entry.ctx.index(id, received)?
+                {
+                    out.push(Data::IndexPrice(index));
+                }
+                if demand.contains(&(Channel::Funding, id))
+                    && let Some(rate) = entry.ctx.funding(id, received)?
+                {
+                    out.push(Data::FundingRate(rate));
+                }
+                Ok(())
+            })();
+            if let Err(error) = parsed {
+                log::warn!("TxFlow context for {id} quarantined: {error:#}");
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::enums::BookAction;
+    use tokio::{net::TcpListener, sync::mpsc};
+    use tokio_tungstenite::accept_async;
+
+    fn btc() -> anyhow::Result<TickSpec> {
+        Ok(TickSpec {
+            id: crate::instrument_id("BTC-USDC")?,
+            index: 1,
+            tick: "0.1".parse().map_err(anyhow::Error::msg)?,
+            lot: "0.0001".parse().map_err(anyhow::Error::msg)?,
+        })
+    }
+
+    fn depth(kind: &str, seq: u64, prev: Option<u64>, bid: &str) -> Message {
+        Message::text(
+            json!({"channel":"l2BookDepth","data":{"coin":"BTC-USDC","id":1,"time":1,"seq":seq,
+            "prevSeq":prev,"type":kind,"levels":[[{"px":bid,"sz":"1.0000","n":1}],[{"px":"60001.0","sz":"1.0000","n":1}]]}})
+            .to_string(),
+        )
+    }
+
+    fn stream(
+        url_ws: String,
+        sender: mpsc::UnboundedSender<DataEvent>,
+    ) -> anyhow::Result<(Stream, CancellationToken)> {
+        let cancel = CancellationToken::new();
+        Ok((
+            Stream {
+                config: TxflowDataClientConfig {
+                    url_ws,
+                    io_timeout_secs: 2,
+                    heartbeat_secs: 1,
+                    pong_timeout_secs: 1,
+                    ..Default::default()
+                },
+                specs: HashMap::from([(1, btc()?)]),
+                sender: EventSender::from(sender),
+                cancel: cancel.clone(),
+            },
+            cancel,
+        ))
+    }
+
+    async fn next_text(ws: &mut WebSocketStream<TcpStream>) -> anyhow::Result<serde_json::Value> {
+        loop {
+            let message = ws.next().await.context("client went away")??;
+            if let Message::Text(text) = message {
+                let value: serde_json::Value = serde_json::from_str(&text)?;
+                if value.get("method").and_then(serde_json::Value::as_str) == Some("ping") {
+                    ws.send(Message::text(r#"{"method":"PONG"}"#)).await?;
+                    continue;
+                }
+                return Ok(value);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sequence_gap_resubscribes_and_restarts_from_snapshot() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            let mut ws = accept_async(tcp).await?;
+            let subscribe = next_text(&mut ws).await?;
+            assert_eq!(
+                subscribe,
+                json!({"method":"subscribe","type":"l2BookDepth","subscription":{"type":"l2BookDepth","coin":"1"}})
+            );
+            ws.send(depth("snapshot", 10, None, "60000.0")).await?;
+            ws.send(depth("delta", 11, Some(10), "60000.0")).await?;
+            ws.send(depth("delta", 13, Some(12), "59999.0")).await?;
+            ws.send(depth("delta", 14, Some(13), "59998.0")).await?;
+            let unsubscribe = next_text(&mut ws).await?;
+            assert_eq!(
+                unsubscribe
+                    .get("method")
+                    .and_then(serde_json::Value::as_str),
+                Some("unsubscribe")
+            );
+            let again = next_text(&mut ws).await?;
+            assert_eq!(
+                again.get("method").and_then(serde_json::Value::as_str),
+                Some("subscribe")
+            );
+            ws.send(depth("delta", 15, Some(14), "59997.0")).await?;
+            ws.send(depth("snapshot", 15, None, "59990.0")).await?;
+            while let Some(Ok(message)) = ws.next().await {
+                if let Message::Text(text) = message
+                    && text.contains("ping")
+                {
+                    ws.send(Message::text(r#"{"method":"PONG"}"#)).await?;
+                }
+            }
+            anyhow::Ok(())
+        });
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let (stream, cancel) = stream(url, tx)?;
+        let id = btc()?.id;
+        let (_demand, rx) = watch::channel(Demand::from([(Channel::Depth, id)]));
+        let task = tokio::spawn(stream.connect_and_run(rx).await?);
+        let mut seen = Vec::new();
+        while seen.len() < 3 {
+            let Some(DataEvent::Data(Data::BookDeltas(batch))) =
+                timeout(Duration::from_secs(5), events.recv()).await?
+            else {
+                anyhow::bail!("unexpected event");
+            };
+            let first = batch.deltas.first().context("empty batch")?;
+            seen.push((batch.sequence, first.action));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (10, BookAction::Clear),
+                (11, BookAction::Update),
+                (15, BookAction::Clear)
+            ]
+        );
+        cancel.cancel();
+        task.await?;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_pong_reconnects_and_resubscribes() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            let mut silent = accept_async(tcp).await?;
+            let first = silent.next().await.context("missing subscribe")??;
+            assert!(first.to_text()?.contains("allAssetCtxs"));
+            let (tcp, _) = listener.accept().await?;
+            let mut second = accept_async(tcp).await?;
+            let again = next_text(&mut second).await?;
+            assert_eq!(
+                again.get("type").and_then(serde_json::Value::as_str),
+                Some("allAssetCtxs")
+            );
+            anyhow::Ok(())
+        });
+        let (tx, _events) = mpsc::unbounded_channel();
+        let (stream, cancel) = stream(url, tx)?;
+        let id = btc()?.id;
+        let (_demand, rx) =
+            watch::channel(Demand::from([(Channel::Mark, id), (Channel::Funding, id)]));
+        let task = tokio::spawn(stream.connect_and_run(rx).await?);
+        timeout(Duration::from_secs(8), server).await???;
+        cancel.cancel();
+        task.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trades_dedupe_by_tid_and_misfits_are_quarantined() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let trade = |tid: u64, px: &str| {
+            json!({"coin":"BTC-USDC","symbol":"BTC-USDC","instrumentId":1,"side":"B","px":px,
+                "sz":"0.0001","time":1,"hash":"0x","tid":tid,"users":["0xa","0xb"]})
+        };
+        let frames = vec![
+            json!({"channel":"trades","data":[trade(1, "60000.0"), trade(2, "60000.05")]}),
+            json!({"channel":"trades","data":[trade(1, "60000.0")]}),
+            json!({"channel":"trades","data":[trade(3, "60000.1")]}),
+        ];
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            let mut ws = accept_async(tcp).await?;
+            next_text(&mut ws).await?;
+            for frame in frames {
+                ws.send(Message::text(frame.to_string())).await?;
+            }
+            while let Some(Ok(_)) = ws.next().await {}
+            anyhow::Ok(())
+        });
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let (stream, cancel) = stream(url, tx)?;
+        let id = btc()?.id;
+        let (_demand, rx) = watch::channel(Demand::from([(Channel::Trades, id)]));
+        let task = tokio::spawn(stream.connect_and_run(rx).await?);
+        for expected in ["1", "3"] {
+            let Some(DataEvent::Data(Data::Trade(tick))) =
+                timeout(Duration::from_secs(5), events.recv()).await?
+            else {
+                anyhow::bail!("missing trade {expected}");
+            };
+            assert_eq!(tick.trade_id.as_str(), expected);
+        }
+        cancel.cancel();
+        task.await?;
+        server.abort();
+        Ok(())
+    }
+}
