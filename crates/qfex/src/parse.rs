@@ -1,4 +1,7 @@
 //! Pure QFEX reference data, trade and pulsed book decoders.
+//! `lot_size` is the published order lot. `size_increment` is the step sizes arrive in: the lot,
+//! unless `SIZE_INCREMENTS` declares a finer step the venue was seen printing. IBIT-USD publishes
+//! a 0.01 lot but printed a 28.399 trade on 2026-11-29 (`test_data/trade-IBIT-off-lot.jsonl`).
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
@@ -17,6 +20,8 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::common::{instrument_id, price, size};
+
+const SIZE_INCREMENTS: &[(&str, &str)] = &[("IBIT-USD", "0.001")];
 
 #[derive(Clone, Copy, Debug)]
 pub struct TickSpec {
@@ -65,6 +70,7 @@ pub fn instruments(body: &[u8], received: UnixNanos) -> anyhow::Result<Vec<Instr
         anyhow::ensure!(!row.base_asset.is_empty(), "missing Qfex base: {id}");
         let tick: Price = row.tick_size.parse().map_err(anyhow::Error::msg)?;
         let lot: Quantity = row.lot_size.parse().map_err(anyhow::Error::msg)?;
+        let increment = size_increment(row.symbol, lot)?;
         anyhow::ensure!(
             row.symbol.rsplit_once('-') == Some((row.base_asset, row.quote_asset)),
             "QFEX symbol and currency pair differ for {id}"
@@ -81,9 +87,9 @@ pub fn instruments(body: &[u8], received: UnixNanos) -> anyhow::Result<Vec<Instr
             .settlement_currency(settlement)
             .is_inverse(false)
             .price_precision(tick.precision)
-            .size_precision(lot.precision)
+            .size_precision(increment.precision)
             .price_increment(tick)
-            .size_increment(lot)
+            .size_increment(increment)
             .lot_size(lot)
             .min_quantity(row.min_quantity.parse().map_err(anyhow::Error::msg)?)
             .max_quantity(row.max_quantity.parse().map_err(anyhow::Error::msg)?)
@@ -95,6 +101,20 @@ pub fn instruments(body: &[u8], received: UnixNanos) -> anyhow::Result<Vec<Instr
     }
     anyhow::ensure!(!out.is_empty(), "Qfex returned no active perpetuals");
     Ok(out)
+}
+
+fn size_increment(symbol: &str, lot: Quantity) -> anyhow::Result<Quantity> {
+    let Some(&(_, declared)) = SIZE_INCREMENTS.iter().find(|(name, _)| *name == symbol) else {
+        return Ok(lot);
+    };
+    let increment: Quantity = declared.parse().map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        lot.as_decimal()
+            .checked_rem(increment.as_decimal())
+            .is_some_and(|remainder| remainder.is_zero()),
+        "declared QFEX size increment {increment} for {symbol} does not divide its lot {lot}"
+    );
+    Ok(increment)
 }
 
 pub(crate) fn specs(instruments: &[InstrumentAny]) -> HashMap<String, TickSpec> {
@@ -464,6 +484,26 @@ mod tests {
         assert_eq!(tick.trade_id.as_str(), trade.trade_id);
         assert_eq!(tick.aggressor_side, AggressorSide::Buy);
         assert_eq!(tick.ts_init, row.ts_recv_ns);
+        Ok(())
+    }
+
+    #[test]
+    fn ibit_trade_finer_than_published_lot_keeps_exact_size() -> anyhow::Result<()> {
+        let row: Capture =
+            serde_json::from_str(include_str!("../test_data/refdata-IBIT-USD.jsonl"))?;
+        let defs = instruments(row.raw.as_bytes(), row.ts_recv_ns)?;
+        let Some(InstrumentAny::CryptoPerpetual(def)) = defs.first() else {
+            anyhow::bail!("missing contract")
+        };
+        assert_eq!(def.lot_size.to_string(), "0.01");
+        assert_eq!(def.size_increment.to_string(), "0.001");
+        let spec = TickSpec::from(def);
+        let row: Capture =
+            serde_json::from_str(include_str!("../test_data/trade-IBIT-off-lot.jsonl"))?;
+        let trade: WireTrade = serde_json::from_str(&row.raw)?;
+        let tick = trade.tick(spec, row.ts_recv_ns)?;
+        assert_eq!(tick.size.to_string(), "28.399");
+        assert_eq!(tick.size.precision, def.size_precision);
         Ok(())
     }
 
