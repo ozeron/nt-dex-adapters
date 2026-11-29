@@ -15,6 +15,7 @@ import time
 import urllib.request
 
 from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
 
 HOST = "rpc.txflow.com"
 WS_CHANNELS = ("l2Book", "l2BookDepth", "bbo", "trades", "activeAssetCtx")
@@ -63,8 +64,9 @@ async def run(args, archive):
                     write(url, channel, raw, connection=connection)
             finally:
                 ping_task.cancel()
+                await asyncio.gather(ping_task, return_exceptions=True)
 
-    async def api_ws():
+    async def api_ws(connection):
         url = f"wss://{HOST}/api-ws"
         async with connect(url, ping_interval=None, max_size=None) as socket:
             for coin in args.coin:
@@ -82,9 +84,10 @@ async def run(args, archive):
             try:
                 async for raw in socket:
                     channel = json.loads(raw).get("channel", "?")
-                    write(url, channel, raw)
+                    write(url, channel, raw, connection=connection)
             finally:
                 ping_task.cancel()
+                await asyncio.gather(ping_task, return_exceptions=True)
 
     async def poll(body):
         url = f"https://{HOST}/info"
@@ -106,20 +109,22 @@ async def run(args, archive):
             archive.flush()
             await asyncio.sleep(REST_EVERY_SECS)
 
-    async def node_ws_forever():
+    async def capture_socket(path, read):
         connection = 0
         while True:
             try:
-                await node_ws(connection)
-            except Exception as error:  # noqa: BLE001
-                write(f"wss://{HOST}/ws", "interruption", repr(error), connection=connection)
+                await read(connection)
+                reason = "stream closed"
+            except (OSError, WebSocketException) as error:
+                reason = repr(error)
+            write(f"wss://{HOST}/{path}", "interruption", reason, connection=connection)
             connection += 1
             await asyncio.sleep(1)
 
     try:
         async with asyncio.timeout(args.seconds), asyncio.TaskGroup() as group:
-            group.create_task(node_ws_forever())
-            group.create_task(api_ws())
+            group.create_task(capture_socket("ws", node_ws))
+            group.create_task(capture_socket("api-ws", api_ws))
             group.create_task(rest_poller())
     except TimeoutError:
         pass

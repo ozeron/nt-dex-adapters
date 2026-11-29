@@ -43,3 +43,31 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("marketTicker", requests)
         rows = [json.loads(line) for line in archive.getvalue().splitlines()]
         self.assertTrue(any(r["channel"] == "interruption" and r["source"].endswith("/info") for r in rows))
+
+    async def test_api_stream_reconnects_after_a_clean_close(self):
+        meta = '{"data":{"universe":[{"index":1,"baseCurrency":"BTC"}]}}'
+        calls = []
+
+        @asynccontextmanager
+        async def connect(url, **kwargs):
+            if not url.endswith("/api-ws"):
+                async with idle_socket() as socket:
+                    yield socket
+                return
+            calls.append(url)
+
+            class Socket:
+                async def send(self, text):
+                    pass
+
+                async def __aiter__(self):
+                    yield '{"channel":"ticker","data":{}}'
+
+            yield Socket()
+
+        archive = io.StringIO()
+        with patch.object(capture, "post_info", return_value=meta), patch.object(capture, "connect", connect):
+            await capture.run(SimpleNamespace(coin=["1"], seconds=1.2), archive)
+        self.assertGreaterEqual(len(calls), 2)
+        rows = [json.loads(line) for line in archive.getvalue().splitlines()]
+        self.assertEqual([r["connection"] for r in rows if r["channel"] == "ticker"][:2], [0, 1])
