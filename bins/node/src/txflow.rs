@@ -290,6 +290,7 @@ struct BookCheck {
     snapshots: usize,
     crossed: usize,
     gaps: usize,
+    unchecked: usize,
 }
 
 fn check_books(
@@ -326,13 +327,19 @@ fn check_books(
             .is_some_and(|delta| delta.action == BookAction::Clear);
         if snapshot {
             check.snapshots = check.snapshots.saturating_add(1);
+            books
+                .entry(id)
+                .or_insert_with(|| OrderBook::new(id, BookType::L2_MBP));
         } else if last_seq.get(&id).and_then(|seq| seq.checked_add(1)) != Some(deltas.sequence) {
             check.gaps = check.gaps.saturating_add(1);
+            books.remove(&id);
         }
         last_seq.insert(id, deltas.sequence);
-        let book = books
-            .entry(id)
-            .or_insert_with(|| OrderBook::new(id, BookType::L2_MBP));
+        let Some(book) = books.get_mut(&id) else {
+            check.unchecked = check.unchecked.saturating_add(1);
+            batches.push(deltas);
+            continue;
+        };
         book.apply_deltas(&deltas)?;
         if let (Some(bid), Some(ask)) = (book.best_bid_price(), book.best_ask_price())
             && bid >= ask
@@ -444,8 +451,8 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
     }
     for (id, check) in &report {
         println!(
-            "  {id}: {} book batches ({} snapshots), {} crossed states, {} sequence gaps",
-            check.batches, check.snapshots, check.crossed, check.gaps
+            "  {id}: {} book batches ({} snapshots), {} crossed states, {} catalog sequence discontinuities, {} batches without a verified book",
+            check.batches, check.snapshots, check.crossed, check.gaps, check.unchecked
         );
     }
     println!("replayed and matched {delivered} TxFlow events");
@@ -627,6 +634,30 @@ mod tests {
         assert!(feeds.check(&unexpected).is_err());
         assert_eq!(feeds.delivered.load(Ordering::Relaxed), 0);
         assert!(feeds.mismatch.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_sequence_cannot_prove_a_crossed_book() -> anyhow::Result<()> {
+        let id = instrument_id("BTC-USDC")?;
+        let mut clear = OrderBookDelta::clear(id, 1, 1.into(), 1.into());
+        clear.flags &= !crate::F_LAST;
+        let level = |seq: u64, side, px: &str| {
+            OrderBookDelta::new_checked(
+                id,
+                BookAction::Update,
+                BookOrder::new(side, Price::from(px), Quantity::from("1"), 0),
+                crate::F_LAST,
+                seq,
+                seq.into(),
+                seq.into(),
+            )
+        };
+        let ask = level(1, OrderSide::Sell, "100")?;
+        let bid = level(3, OrderSide::Buy, "101")?;
+        let (_, checks) = check_books(vec![clear, ask, bid])?;
+        let check = checks.get(&id).context("missing book check")?;
+        assert_eq!((check.gaps, check.crossed, check.unchecked), (1, 0, 1));
         Ok(())
     }
 
