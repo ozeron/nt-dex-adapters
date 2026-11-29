@@ -127,6 +127,7 @@ fn same_detail(left: &Data, right: &Data) -> bool {
         }
         (Data::BookDeltas(a), Data::BookDeltas(b)) => {
             a.ts_event == b.ts_event
+                && a.flags == b.flags
                 && a.deltas.len() == b.deltas.len()
                 && a.deltas.iter().zip(&b.deltas).all(|(x, y)| {
                     x == y
@@ -703,6 +704,11 @@ mod tests {
         changed = delta;
         changed.order.price = Price::from("1.00");
         assert!(!same_detail(&original, &batch(changed)?));
+        let Data::BookDeltas(mut changed) = batch(delta)? else {
+            anyhow::bail!("expected book batch")
+        };
+        changed.flags ^= crate::F_LAST;
+        assert!(!same_detail(&original, &Data::BookDeltas(changed)));
         Ok(())
     }
 }
