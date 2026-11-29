@@ -357,7 +357,9 @@ impl Stream {
         if !depth.is_snapshot() {
             match book.last_seq {
                 None => return Ok(Vec::new()),
-                Some(last) if depth.prev_seq != Some(last) => {
+                Some(last)
+                    if depth.prev_seq != Some(last) || last.checked_add(1) != Some(depth.seq) =>
+                {
                     log::warn!(
                         "TxFlow book gap for {}: last seq {last}, frame prevSeq {:?} seq {}; resubscribing",
                         spec.id,
@@ -576,6 +578,13 @@ mod tests {
 
     #[tokio::test]
     async fn sequence_gap_resubscribes_and_restarts_from_snapshot() -> anyhow::Result<()> {
+        for previous in [11, 12] {
+            check_gap(previous).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_gap(previous: u64) -> anyhow::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}", listener.local_addr()?);
         let server = tokio::spawn(async move {
@@ -588,7 +597,8 @@ mod tests {
             );
             ws.send(depth("snapshot", 10, None, "60000.0")).await?;
             ws.send(depth("delta", 11, Some(10), "60000.0")).await?;
-            ws.send(depth("delta", 13, Some(12), "59999.0")).await?;
+            ws.send(depth("delta", 13, Some(previous), "59999.0"))
+                .await?;
             ws.send(depth("delta", 14, Some(13), "59998.0")).await?;
             let unsubscribe = next_text(&mut ws).await?;
             assert_eq!(
