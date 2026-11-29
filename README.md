@@ -8,6 +8,7 @@ Out-of-tree Rust market-data clients for NautilusTrader perpetual futures. Aster
 | `crates/variational` | Local candidate for Omni perpetual WebSocket marks. [Scope and qualification](docs/variational-checklist.md) |
 | `crates/ondo-perps` | Ondo public WebSocket trades, top-of-book quotes, and optional L2 snapshots. [Usage and evidence](docs/ondo-perps-checklist.md) |
 | `crates/qfex` | QFEX public BBO, displayed books, trades, mark/index prices, funding and candles |
+| `crates/grvt` | GRVT public full-depth books, trades, quotes, mark/index prices, funding, klines and trade history |
 | `bins/node` | `nt-dex-node`: live recording, Parquet catalog import and inspection, and venue-specific replay |
 | `tools/capture` | `nt-dex-capture`: records raw public feed sessions to JSONL for fixtures and replay tests |
 | `scripts/gate.sh` | Check Rust comment placement, format, lint, test, and audit the workspace |
@@ -107,3 +108,55 @@ For Python raw capture, run `python3 scripts/capture_qfex.py sample.jsonl.gz US5
 **Comparison with the public Rust adapter.** Both connectors consume native BBO, convert `level2` snapshots to deltas, and expose mark, underlier, implied funding, REST books and closed REST candles. The public adapter targets Nautilus 0.67 and also exposes a fixed ten-level depth object. This workspace targets 0.68 and keeps native IDs such as `AAPL-USD.QFEX` and the existing streaming catalog format. Open interest, min/max prices, market stats and streamed reference-data changes remain outside this connector’s coverage. [Public adapter at the reviewed revision](https://github.com/chai-rs/nautilus-qfex/tree/fa2aa9beab61aadf645968ddfcacbe8cd7b011cc)
 
 **Verification.** A 90-second US500-USD and SKHYNIX-KRW catalog replay delivered 354 native quotes, 354 book snapshots, 102 trades, 178 marks, 99 index prices, 5 funding updates and 2 closed bars. The books had zero crossed states. Over a separate US500 capture window all 69 BBOs, 69 books, 49 trades, 35 marks, 19 underliers and the funding observation matched the catalog. Both bars matched REST OHLC and base quantity. Full-day qualification of the expanded feed set is pending.
+
+
+## GRVT market data
+
+GRVT mainnet public data only, with no authentication and no execution. The adapter uses the `full` JSON encoding at `wss://market-data.grvt.io/ws/full` and `https://market-data.grvt.io/full/v1/*`. Instrument IDs keep the native names, for example `BTC_USDT_Perp.GRVT`. The recorder defaults to BTC, ETH and SOL. Use `--debug-frames` to log raw public frames.
+
+```sh
+python3 scripts/capture_grvt.py captures/grvt/session.jsonl.gz BTC_USDT_Perp ETH_USDT_Perp SOL_USDT_Perp --seconds 3600
+cargo run -p nt-dex-node -- record-grvt /tmp/grvt-sample --seconds 600
+cargo run -p nt-dex-node -- summary /tmp/grvt-sample
+cargo run -p nt-dex-node -- replay-grvt /tmp/grvt-sample
+cargo run -p nt-dex-node -- reconcile-grvt /tmp/grvt-sample
+```
+
+| GRVT source | Nautilus data | Behavior |
+| --- | --- | --- |
+| REST `all_instruments` | `CryptoPerpetual` | 184 active USDT-settled perpetuals. `tick_size` sets the price increment. `min_size` is both the size increment and the lot: every REST book level and recent trade on all 184 markets was a multiple of it on 2026-11-29. `min_notional` is included. The funding interval is 4 h or 8 h. |
+| WS `v1.book.d@100` | `OrderBookDeltas` | A full-depth snapshot arrives first, then changed levels only, with size `0` removing a level. The snapshot becomes a Clear plus Adds. Each delta frame is one batch ending in `F_LAST`. `book.d` has no depth limit, so a requested subscription depth is ignored. |
+| WS `v1.trade@500` | `TradeTick` | Keeps the venue trade ID (`execution-fill`), aggressor, price, size and `event_time`. RPI and RFQ prints are public trades and are kept. |
+| WS `v1.mini.d@0` | `QuoteTick`, `MarkPriceUpdate`, `IndexPriceUpdate` | The raw mini ticker sends only the fields that changed. Fields are merged per instrument, and a quote is published when the two-sided top of book changes. Mark and index keep their nine published decimals. |
+| WS `v1.ticker.d@1000` | `FundingRateUpdate` | `funding_rate` is in percentage points, so it is divided by 100. The stream docs say "centibeeps", but the REST funding history documents percent and carries the same values. The update includes the interval and `next_funding_time` and is published when either changes. |
+| REST `book`, `trade_history`, `kline`, `funding` | `BookResponse`, `TradesResponse`, `BarsResponse`, `FundingRatesResponse` | History pages backwards through the venue cursor. Bars are closed external LAST klines stamped at interval close. The open candle is skipped. |
+
+**Sequencing and recovery.** Sequence numbers are scoped to one stream/selector on one gateway connection. Snapshots carry `0`, the first delta equals the acknowledged `first_sequence_number`, and each later delta adds one. A lower number is a duplicate and is dropped. A jump, a delta before its snapshot, a missing subscribe acknowledgement after the I/O timeout, a missing Pong to the 10-second Ping, or an unparseable book frame reconnects with backoff and resubscribes. The new book snapshot then starts with a Clear. A reconnect usually lands on a gateway with an unrelated counter, so catalog book sequences add an offset per instrument to stay strictly increasing. On a reconnect, the trade snapshot replays the last 500 prints. The first subscription only seeds a trade-ID watermark from that snapshot. After a reconnect, snapshot trades above the watermark are published, which recovers up to 500 trades missed during the outage. A misfit trade or ticker payload is logged with its raw frame and dropped while the socket stays up.
+
+**Prior art.** No code was borrowed. The upstream RFC ([nautilus_trader#4871](https://github.com/nautechsystems/nautilus_trader/issues/4871)) was closed as not planned. The community prototype branch it links returned 404 when this adapter was built. Its one documented lesson, payload drift, is handled by ignoring unknown fields and accepting numeric fields as strings or numbers. The docs site blocks some IPs through Cloudflare, but the API hosts did not.
+
+**Comparison with existing connectors.** The following were reviewed for protocol handling only; no code was copied:
+- [CCXT `grvt`](https://github.com/ccxt/ccxt/blob/master/python/ccxt/pro/grvt.py) (all languages, including Rust `ccxt-pro`): defaults to `v1.book.d@500` and resets the book on sequence 0. Deltas are applied without a gap check. It divides `funding_rate` by 100, which matches the reading here.
+- [Hummingbot `grvt_perpetual`](https://github.com/hummingbot/hummingbot/tree/master/hummingbot/connector/derivative/grvt_perpetual): uses `book.d@100` and `trade@50` and sequences book diffs by `event_time`. It treats the `v1.trade` snapshot as live trades, so every connect replays 50 old prints. It reads the deprecated `funding_rate_8h_curr` unchanged.
+- [GRVT's Python SDK](https://github.com/gravity-technologies/grvt-pysdk/blob/main/src/pysdk/grvt_ccxt_ws.py): reconnects on transport failure but does not check sequence numbers.
+
+This adapter is stricter than all three on sequence gaps, duplicates and trade-snapshot replay.
+
+**Verification.** On 2026-11-29 a 20-minute `record-grvt` run (20:37–20:57 UTC) recorded the following for BTC, ETH and SOL:
+- 435,785 book deltas in 21,711 batches, 15,581 quotes, 36 trades, 3,272 marks, 3,296 index prices and 18 funding updates.
+- `summary` found 0 crossed book states and 0 deltas out of venue order.
+- `replay-grvt` rebuilt every book incrementally with no crossed state, delivered every trade, quote and book batch through a backtest, and matched every mark, index and funding row.
+- `reconcile-grvt` covered the 19 whole minutes inside the window. All 35 recorded trades matched `trade_history` trade IDs exactly, with no missing or extra trades, and matched kline trade counts minute by minute.
+
+A separate raw capture (`scripts/capture_grvt.py`, 46 minutes, same three markets) saw 121,489 consecutive deltas with no gaps, duplicates or reconnects. Reconnect, gap, duplicate, trade-recovery, missing-ack and missing-Pong handling are covered by mock-socket tests and a two-connection mainnet fixture. GRVT trades are sparse: about 2 per minute across all three markets.
+
+**Open.**
+- Full-day qualification has not been run.
+- No reconnect has occurred on live mainnet yet, so recovery is proven only against the mock socket and the captured reconnect.
+- Live `subscribe_bars` is not implemented; `request_bars` returns closed klines.
+- Markets listed after connect need a reconnect.
+- Trade recovery after a reconnect is capped at the 500-trade snapshot.
+- RPI and RFQ flags are not carried on `TradeTick`.
+- The `lite` encoding and `useGlobalSequenceNumber` are not used.
+- `num_snapshots` from the acknowledgement is not checked.
+
