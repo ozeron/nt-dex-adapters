@@ -602,10 +602,9 @@ mod tests {
             awaiting_pong: false,
         };
         let raw = r#"{"coin":"BTC-USDC","id":1,"type":"delta","seq":11,"prevSeq":10,"levels":[[],[]],"time":10}"#;
-        assert!(
-            stream
-                .depth(raw, &demand, &mut session, 0.into())?
-                .is_empty()
+        assert_eq!(
+            stream.depth(raw, &demand, &mut session, 0.into())?,
+            Vec::<Data>::new()
         );
         assert_eq!(session.books.get(&1).context("book")?.last_frame, start);
         Ok(())
