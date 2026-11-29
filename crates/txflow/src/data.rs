@@ -40,7 +40,6 @@ use crate::{
 
 #[derive(Debug)]
 struct Session {
-    demand: watch::Sender<Demand>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -59,6 +58,7 @@ pub struct TxflowDataClient {
     http: TxflowHttpClient,
     sender: EventSender<DataEvent>,
     specs: Arc<HashMap<InstrumentId, TickSpec>>,
+    demand: watch::Sender<Demand>,
     session: Option<Session>,
 }
 
@@ -72,6 +72,7 @@ impl TxflowDataClient {
             sender: try_get_data_event_sender()
                 .context("TxFlow requires a Nautilus data sender")?,
             specs: Arc::default(),
+            demand: watch::Sender::new(Demand::new()),
             session: None,
         })
     }
@@ -85,14 +86,14 @@ impl TxflowDataClient {
 
     fn add_demand(&self, ids: &[InstrumentId], kind: Channel) -> anyhow::Result<()> {
         anyhow::ensure!(!ids.is_empty(), "TxFlow subscription has no instruments");
-        let session = self.session()?;
+        self.session()?;
         for id in ids {
             anyhow::ensure!(
                 self.specs.contains_key(id),
                 "unknown or delisted TxFlow instrument {id}"
             );
         }
-        session.demand.send_if_modified(|current| {
+        self.demand.send_if_modified(|current| {
             let before = current.len();
             current.extend(ids.iter().map(|&id| (kind, id)));
             before != current.len()
@@ -102,10 +103,7 @@ impl TxflowDataClient {
 
     fn remove_demand(&self, ids: &[InstrumentId], kind: Channel) -> anyhow::Result<()> {
         anyhow::ensure!(!ids.is_empty(), "TxFlow subscription has no instruments");
-        if !self.is_connected() {
-            return Ok(());
-        }
-        self.session()?.demand.send_if_modified(|current| {
+        self.demand.send_if_modified(|current| {
             let before = current.len();
             for id in ids {
                 current.remove(&(kind, *id));
@@ -204,11 +202,12 @@ impl DataClient for TxflowDataClient {
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
+        self.demand.send_replace(Demand::new());
         self.stop()
     }
 
     fn dispose(&mut self) -> anyhow::Result<()> {
-        self.stop()
+        self.reset()
     }
 
     fn is_connected(&self) -> bool {
@@ -237,8 +236,13 @@ impl DataClient for TxflowDataClient {
             sender: self.sender.clone(),
             cancel: cancel.clone(),
         };
-        let (demand, receiver) = watch::channel(Demand::new());
-        let task = stream.connect_and_run(receiver).await?;
+        for (_, id) in self.demand.borrow().iter() {
+            anyhow::ensure!(
+                specs.iter().any(|spec| spec.id == *id),
+                "subscribed market {id} is no longer listed"
+            );
+        }
+        let task = stream.connect_and_run(self.demand.subscribe()).await?;
         for instrument in instruments {
             self.sender
                 .send(DataEvent::Data(instrument.into()))
@@ -251,7 +255,6 @@ impl DataClient for TxflowDataClient {
             .collect::<HashMap<_, _>>()
             .into();
         self.session = Some(Session {
-            demand,
             cancel,
             task: get_runtime().spawn(task),
         });

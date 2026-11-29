@@ -1,0 +1,99 @@
+//! Explicit client reconnect must restore the subscriptions retained by the data engine.
+
+use std::time::Duration;
+
+use anyhow::Context;
+use futures_util::{SinkExt, StreamExt};
+use nautilus_common::{
+    clients::DataClient,
+    live::{runner::replace_data_event_sender, sender::EventSender},
+    messages::data::SubscribeTrades,
+};
+use nautilus_core::UUID4;
+use nautilus_model::identifiers::ClientId;
+use nt_dex_txflow::{config::TxflowDataClientConfig, data::TxflowDataClient, instrument_id};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::mpsc,
+    time::timeout,
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+#[tokio::test]
+async fn explicit_reconnect_restores_trade_subscription() -> anyhow::Result<()> {
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let ws = TcpListener::bind("127.0.0.1:0").await?;
+    let config = TxflowDataClientConfig {
+        url_http: format!("http://{}", http.local_addr()?),
+        url_ws: format!("ws://{}", ws.local_addr()?),
+        ..Default::default()
+    };
+    let http_task = tokio::spawn(async move {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/perpMeta.jsonl"))?;
+        let body = fixture["raw"].as_str().context("raw metadata")?;
+        for _ in 0..2 {
+            let (mut socket, _) = http.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                anyhow::ensure!(
+                    socket.read_buf(&mut request).await? > 0,
+                    "incomplete metadata request"
+                );
+            }
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+        }
+        anyhow::Ok(())
+    });
+    let (sub, mut seen) = mpsc::unbounded_channel();
+    let ws_task = tokio::spawn(async move {
+        for epoch in 0..2 {
+            let (socket, _) = ws.accept().await?;
+            let mut socket = accept_async(socket).await?;
+            while let Some(Ok(Message::Text(frame))) = socket.next().await {
+                let msg: serde_json::Value = serde_json::from_str(&frame)?;
+                if msg["method"] == "ping" {
+                    socket.send(Message::text(r#"{"method":"PONG"}"#)).await?;
+                } else {
+                    assert_eq!(
+                        msg["subscription"],
+                        serde_json::json!({"type":"trades","coin":"1"})
+                    );
+                    sub.send(epoch)?;
+                }
+            }
+        }
+        anyhow::Ok(())
+    });
+    let (sender, _events) = mpsc::unbounded_channel();
+    replace_data_event_sender(EventSender::from(sender));
+    let client_id = ClientId::from("TXFLOW");
+    let mut client = TxflowDataClient::new(client_id, &config)?;
+    client.connect().await?;
+    client.subscribe_trades(SubscribeTrades::new(
+        instrument_id("BTC-USDC")?,
+        Some(client_id),
+        None,
+        UUID4::new(),
+        0.into(),
+        None,
+        None,
+    ))?;
+    assert_eq!(timeout(Duration::from_secs(2), seen.recv()).await?, Some(0));
+    client.disconnect().await?;
+    client.connect().await?;
+    assert_eq!(timeout(Duration::from_secs(2), seen.recv()).await?, Some(1));
+    client.disconnect().await?;
+    http_task.await??;
+    ws_task.await??;
+    Ok(())
+}
