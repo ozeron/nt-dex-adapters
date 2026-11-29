@@ -418,11 +418,14 @@ impl Stream {
                     continue;
                 }
             };
-            let Some(spec) = row
-                .instrument_id
-                .and_then(|id| self.specs.get(&id))
-                .copied()
-            else {
+            let spec = match row.instrument_id {
+                Some(index) => self.specs.get(&index),
+                None => self
+                    .specs
+                    .values()
+                    .find(|spec| spec.id.symbol.as_str() == row.coin),
+            };
+            let Some(&spec) = spec else {
                 log::warn!("Unknown TxFlow market on trade {}", row.tid);
                 continue;
             };
@@ -653,6 +656,7 @@ mod tests {
             json!({"channel":"trades","data":[trade(1, "60000.0"), {"tid":"bad row"}, trade(2, "60000.05")]}),
             json!({"channel":"trades","data":[trade(1, "60000.0")]}),
             json!({"channel":"trades","data":[{"instrumentId":9999, "coin":"UNKNOWN-USDC", "tid":99, "side":"A", "px":"1", "sz":"1", "time":1,"hash":"0x"},trade(3, "60000.1")]}),
+            json!({"channel":"trades","data":[{"coin":"BTC-USDC","tid":4,"side":"A","px":"60001.0","sz":"0.0001","time":1,"hash":"0x"}]}),
         ];
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await?;
@@ -669,7 +673,7 @@ mod tests {
         let id = btc()?.id;
         let (_demand, rx) = watch::channel(Demand::from([(Channel::Trades, id)]));
         let task = tokio::spawn(stream.connect_and_run(rx).await?);
-        for expected in ["1", "3"] {
+        for expected in ["1", "3", "4"] {
             let Some(DataEvent::Data(Data::Trade(tick))) =
                 timeout(Duration::from_secs(5), events.recv()).await?
             else {
