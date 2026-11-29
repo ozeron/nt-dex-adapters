@@ -37,9 +37,10 @@ async def run(args, archive):
         row = dict(source=source, channel=channel, ts_recv_ns=time.time_ns(), raw=raw, **extra)
         archive.write(json.dumps(row, separators=(",", ":")) + "\n")
 
-    meta = json.loads(post_info({"type": "perpMeta", "includeDelisted": False}))
+    raw_meta = post_info({"type": "perpMeta", "includeDelisted": False})
+    write(f"https://{HOST}/info", "perpMeta", raw_meta)
+    meta = json.loads(raw_meta)
     names = {str(m["index"]): m["baseCurrency"] for m in meta["data"]["universe"]}
-    write(f"https://{HOST}/info", "perpMeta", json.dumps(meta, separators=(",", ":")))
 
     async def node_ws(connection):
         url = f"wss://{HOST}/ws"

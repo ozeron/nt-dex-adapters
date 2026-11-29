@@ -26,7 +26,7 @@ async def idle_socket(*args, **kwargs):
 
 class CaptureTests(unittest.IsolatedAsyncioTestCase):
     async def test_rest_timeout_does_not_finish_capture(self):
-        meta = '{"data":{"universe":[{"index":1,"baseCurrency":"BTC"}]}}'
+        meta = '{ "data": { "universe":[{"index":1,"baseCurrency":"BTC"}] } }'
         requests = []
 
         def post(body):
@@ -42,6 +42,7 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
             await capture.run(SimpleNamespace(coin=["1"], seconds=0.1), archive)
         self.assertIn("marketTicker", requests)
         rows = [json.loads(line) for line in archive.getvalue().splitlines()]
+        self.assertEqual(rows[0]["raw"], meta)
         self.assertTrue(any(r["channel"] == "interruption" and r["source"].endswith("/info") for r in rows))
 
     async def test_api_stream_reconnects_after_a_clean_close(self):
