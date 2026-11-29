@@ -116,6 +116,7 @@ GRVT mainnet public data only, with no authentication and no execution. The adap
 
 ```sh
 python3 scripts/capture_grvt.py captures/grvt/session.jsonl.gz BTC_USDT_Perp ETH_USDT_Perp SOL_USDT_Perp --seconds 3600
+scripts/supervise_capture_grvt.sh 10800 BTC_USDT_Perp ETH_USDT_Perp SOL_USDT_Perp   # restarts into a new archive until the window ends
 cargo run -p nt-dex-node -- record-grvt /tmp/grvt-sample --seconds 600
 cargo run -p nt-dex-node -- summary /tmp/grvt-sample
 cargo run -p nt-dex-node -- replay-grvt /tmp/grvt-sample
