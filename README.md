@@ -8,6 +8,7 @@ Out-of-tree Rust market-data clients for NautilusTrader perpetual futures. Aster
 | `crates/variational` | Local candidate for Omni perpetual WebSocket marks. [Scope and qualification](docs/variational-checklist.md) |
 | `crates/ondo-perps` | Ondo public WebSocket trades, top-of-book quotes, and optional L2 snapshots. [Usage and evidence](docs/ondo-perps-checklist.md) |
 | `crates/qfex` | QFEX public BBO, displayed books, trades, mark/index prices, funding and candles |
+| `crates/txflow` | TxFlow public perpetual BBO, sequenced 200-level books, trades, mark/oracle prices and funding |
 | `bins/node` | `nt-dex-node`: live recording, Parquet catalog import and inspection, and venue-specific replay |
 | `tools/capture` | `nt-dex-capture`: records raw public feed sessions to JSONL for fixtures and replay tests |
 | `scripts/gate.sh` | Check Rust comment placement, format, lint, test, and audit the workspace |
@@ -107,3 +108,43 @@ For Python raw capture, run `python3 scripts/capture_qfex.py sample.jsonl.gz US5
 **Comparison with the public Rust adapter.** Both connectors consume native BBO, convert `level2` snapshots to deltas, and expose mark, underlier, implied funding, REST books and closed REST candles. The public adapter targets Nautilus 0.67 and also exposes a fixed ten-level depth object. This workspace targets 0.68 and keeps native IDs such as `AAPL-USD.QFEX` and the existing streaming catalog format. Open interest, min/max prices, market stats and streamed reference-data changes remain outside this connector’s coverage. [Public adapter at the reviewed revision](https://github.com/chai-rs/nautilus-qfex/tree/fa2aa9beab61aadf645968ddfcacbe8cd7b011cc)
 
 **Verification.** A 90-second US500-USD and SKHYNIX-KRW catalog replay delivered 354 native quotes, 354 book snapshots, 102 trades, 178 marks, 99 index prices, 5 funding updates and 2 closed bars. The books had zero crossed states. Over a separate US500 capture window all 69 BBOs, 69 books, 49 trades, 35 marks, 19 underliers and the funding observation matched the catalog. Both bars matched REST OHLC and base quantity. Full-day qualification of the expanded feed set is pending.
+
+## TxFlow market data
+
+Record public perpetual data from TxFlow mainnet (`rpc.txflow.com`) into a fresh Nautilus streaming catalog. The default markets are `BTC-USDC` and `ETH-USDC`; names are the venue's `perpMeta` names, such as `BTC-USDC.TXFLOW`. The recorder subscribes trades, quotes, L2 deltas, mark, index and funding for each market. Use `--debug-frames` to log raw public WebSocket frames.
+
+```sh
+cargo run -p nt-dex-node -- record-txflow /tmp/txflow-sample --seconds 600 BTC-USDC ETH-USDC SOL-USDC
+cargo run -p nt-dex-node -- summary /tmp/txflow-sample
+cargo run -p nt-dex-node -- replay-txflow /tmp/txflow-sample     # book checks plus backtest replay
+cargo run -p nt-dex-node -- reconcile-txflow /tmp/txflow-sample  # trades vs venue one-minute candles
+python3 scripts/capture_txflow.py sample.jsonl.gz 1 2 --seconds 600  # raw frames by perpMeta index
+```
+
+| TxFlow source | Nautilus data | Behavior |
+| --- | --- | --- |
+| `POST /info` `perpMeta` | `CryptoPerpetual` | Listed (non-delisted) contracts keep the venue name, `priceTick`, `basePrecision` as size and lot increment, `maxLimitOrderSize` as max quantity, USDC quote and settlement. A negative `szDecimals` (DOGE, PEPE) gives lots of 10 or more. Halted contracts are still listed. |
+| WS `l2BookDepth` | `OrderBookDeltas` | A 200-level snapshot becomes a Clear followed by Adds. A delta becomes Updates and Deletes (`sz` 0) with the venue `seq`. The venue also sends unprompted snapshots every 0.2–10 s. A `{"px":"0","sz":"0"}` ask placeholder in busy deltas is skipped. |
+| WS `bbo` | `QuoteTick` | Venue best bid and ask with sizes and the venue timestamp. A one-sided book produces no quote. |
+| WS `trades` (node `/ws`) | `TradeTick` | Each fill keeps `tid` as `TradeId`, taker side, price, size and venue time. Several fills can share one transaction hash. |
+| WS `allAssetCtxs` | `MarkPriceUpdate`, `IndexPriceUpdate`, `FundingRateUpdate` | All markets at one block about every 3 s, filtered to subscribed instruments. `oraclePx` is the index. Funding is published **in percent** per hourly settlement and is divided by 100. `nextFundingTime` is kept. `blockTime` is the event time. |
+| `POST /info` `l2Book` | `BookResponse` | `request_book_snapshot` with optional depth. |
+| `POST /info` `candleSnapshot` | reconciliation only | Per-minute trade count `n` and base volume `v`. |
+
+**Wire behavior verified against captures.** `/ws` never acknowledges a subscription, so health comes from a JSON `{"method":"ping"}` every 10 s (the gateway drops a socket silent for about 16 s), a 5 s PONG deadline, and each book's own frames. Within one connection, `seq` is contiguous per instrument across snapshots and deltas. It does **not** carry across connections: BTC started at 802941 on one socket and 704896 on a later one. A delta whose `prevSeq` is not the last published `seq` marks the book unsynced, drops deltas, and resubscribes; the node answers with a snapshot at once. A book silent for 60 s is resubscribed the same way. A transport failure or heartbeat loss reconnects with backoff and restores every subscription. Trades are de-duplicated by `tid` (last 65,536) across reconnects, but trades during an outage are not replayed. `tid` is a venue-wide counter, so it cannot reveal a per-instrument gap. `activeAssetCtx` is not used: the node serves only the last coin subscribed on a socket. Cloudflare rejects HTTP requests without a User-Agent, so the client sends one.
+
+**Comparison with the Hyperliquid adapter.** The wire shapes follow Hyperliquid (`l2Book` levels of `px`/`sz`/`n`, `tid`, `side` `A`/`B`, `activeAssetCtx`). There are four differences. TxFlow funding is in percent where Hyperliquid's is a decimal. TxFlow publishes `nextFundingTime` and `blockTime`, which this adapter keeps; Hyperliquid's parser stamps receive time. `coin` in requests is the numeric `perpMeta` index. TxFlow adds the sequenced `l2BookDepth` feed, which is used here instead of Hyperliquid-style `l2Book` snapshots.
+
+**Verification.**
+- A 30-minute recording of BTC, ETH, SOL and HYPE (2026-11-29 19:13–19:43 UTC) replayed all 20,362 catalog events through a data-only backtest, each matched against its catalog row. The 9,400 book batches, including 658 snapshots, had 0 crossed states and 0 sequence gaps.
+- Recorded trades matched the venue's `candleSnapshot` count and volume in every complete minute: 553, 51, 74 and 55 trades over 113 market-minutes.
+- That run predates the placeholder fix and resubscribed 8 books after rejecting placeholder frames. Each recovered through the venue snapshot with no gap.
+- A 10-minute rerun with the fix (19:44–19:54 UTC) logged no quarantined frames and replayed 6,396 events with 0 crossed states and 0 gaps. Its 197 trades also matched the candles in every complete minute.
+- Across all 237 markets, 9,480 REST book levels, 71,100 REST trades and every mark and oracle price were on tick and lot.
+- In a 52-minute raw capture, the book rebuilt from `l2BookDepth` matched the independent 20-level `l2Book` push on 15,168 of 15,804 time-aligned frames (96%). The misses are frames whose push ticks do not line up.
+
+**Open.**
+- Full-day qualification has not been run.
+- Live recovery after a network outage has only been exercised in mock tests. The live placeholder resyncs are the only live resubscription evidence.
+- Levels that leave the 200-level window without a delta can linger until the next venue snapshot, so depth beyond the top levels is approximate between snapshots.
+- `request_bars`, `request_trades`, `request_funding_rates`, open interest and the `/api-ws` ticker are not exposed. Outcome markets and the `/ws-rtds` crypto price relay are out of scope.
