@@ -342,6 +342,10 @@ impl DataClient for TxflowDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            request.venue.is_none_or(|requested| requested == venue()),
+            "requested instrument venue differs from TxFlow"
+        );
         let client = request.client_id.unwrap_or(self.client_id);
         self.definitions(
             request.request_id,

@@ -147,3 +147,28 @@ fn historical_definition_requests_explain_the_venue_limit() -> anyhow::Result<()
     }
     Ok(())
 }
+
+#[test]
+fn explicit_client_cannot_return_instruments_for_another_venue() -> anyhow::Result<()> {
+    use nautilus_common::messages::data::RequestInstruments;
+    use nautilus_model::identifiers::Venue;
+    let (sender, _events) = mpsc::unbounded_channel();
+    replace_data_event_sender(EventSender::from(sender));
+    let id = ClientId::from("TXFLOW");
+    let client = TxflowDataClient::new(id, &TxflowDataClientConfig::default())?;
+    let request = RequestInstruments::new(
+        None,
+        None,
+        Some(id),
+        Some(Venue::new("OTHER")),
+        UUID4::new(),
+        0.into(),
+        None,
+    );
+    let error = client
+        .request_instruments(request)
+        .err()
+        .context("accepted foreign venue")?;
+    assert!(error.to_string().contains("venue"));
+    Ok(())
+}
