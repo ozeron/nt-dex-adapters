@@ -69,6 +69,10 @@ async fn explicit_reconnect_restores_trade_subscription() -> anyhow::Result<()> 
                         serde_json::json!({"type":"trades","coin":"1"})
                     );
                     sub.send(epoch)?;
+                    if epoch == 1 {
+                        socket.close(None).await?;
+                        break;
+                    }
                 }
             }
         }
@@ -92,6 +96,13 @@ async fn explicit_reconnect_restores_trade_subscription() -> anyhow::Result<()> 
     client.disconnect().await?;
     client.connect().await?;
     assert_eq!(timeout(Duration::from_secs(2), seen.recv()).await?, Some(1));
+    timeout(Duration::from_secs(2), async {
+        while client.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("client remained connected after venue close")?;
     client.disconnect().await?;
     http_task.await??;
     ws_task.await??;

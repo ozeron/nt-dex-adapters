@@ -2,7 +2,15 @@
 //! `l2BookDepth` is fixed at 200 levels per side by the venue, so a requested depth is
 //! accepted and not enforced; consumers can cap the book they build.
 
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::Context;
 use nautilus_common::{
@@ -38,6 +46,7 @@ use crate::{
 
 #[derive(Debug)]
 struct Session {
+    connected: Arc<AtomicBool>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -214,7 +223,10 @@ impl DataClient for TxflowDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        !self.sender.is_closed() && self.session().is_ok()
+        !self.sender.is_closed()
+            && self
+                .session()
+                .is_ok_and(|s| s.connected.load(Ordering::Acquire))
     }
 
     fn is_disconnected(&self) -> bool {
@@ -233,7 +245,9 @@ impl DataClient for TxflowDataClient {
             .await
             .context("load TxFlow instruments")?;
         let cancel = CancellationToken::new();
+        let connected = Arc::default();
         let stream = Stream {
+            connected: Arc::clone(&connected),
             config: self.config.clone(),
             specs: specs.iter().map(|spec| (spec.index, *spec)).collect(),
             sender: self.sender.clone(),
@@ -258,6 +272,7 @@ impl DataClient for TxflowDataClient {
             .collect::<HashMap<_, _>>()
             .into();
         self.session = Some(Session {
+            connected,
             cancel,
             task: get_runtime().spawn(task),
         });

@@ -10,6 +10,10 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -117,6 +121,7 @@ pub(crate) struct Stream {
     pub specs: HashMap<u64, TickSpec>,
     pub sender: EventSender<DataEvent>,
     pub cancel: CancellationToken,
+    pub connected: Arc<AtomicBool>,
 }
 
 struct Session {
@@ -165,6 +170,7 @@ impl Stream {
         mut rx: watch::Receiver<Demand>,
     ) -> anyhow::Result<impl Future<Output = ()> + Send> {
         let first = self.open().await?;
+        self.connected.store(true, Ordering::Release);
         Ok(async move {
             let mut socket = Some(first);
             let mut backoff = 1u64;
@@ -176,6 +182,7 @@ impl Stream {
                         Some(s) => s,
                         None => self.open().await?,
                     };
+                    self.connected.store(true, Ordering::Release);
                     self.serve(connection, &mut rx, &mut recent).await
                 };
                 tokio::select! {
@@ -185,6 +192,7 @@ impl Stream {
                         Err(error) => log::warn!("TxFlow public feed interrupted: {error:#}"),
                     }
                 }
+                self.connected.store(false, Ordering::Release);
                 if started.elapsed() >= Duration::from_secs(30) {
                     backoff = 1;
                 }
@@ -194,6 +202,7 @@ impl Stream {
                 }
                 backoff = backoff.saturating_mul(2).min(30);
             }
+            self.connected.store(false, Ordering::Release);
         })
     }
 
@@ -543,6 +552,7 @@ mod tests {
                 specs: HashMap::from([(1, btc()?)]),
                 sender: EventSender::from(sender),
                 cancel: cancel.clone(),
+                connected: Arc::default(),
             },
             cancel,
         ))
