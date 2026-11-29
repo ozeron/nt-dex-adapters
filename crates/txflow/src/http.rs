@@ -85,13 +85,28 @@ impl TxflowHttpClient {
         start_ms: u64,
         end_ms: u64,
     ) -> anyhow::Result<Vec<CandleStat>> {
-        let (body, _) = self
-            .post(&json!({"type": "candleSnapshot", "req": {
-                "coin": spec.index.to_string(), "interval": "1m",
-                "startTime": start_ms, "endTime": end_ms}}))
-            .await?;
-        minute_page(&body, &spec.index.to_string(), start_ms, end_ms)
+        let coin = spec.index.to_string();
+        let mut bars = Vec::new();
+        for (start, end) in candle_windows(start_ms, end_ms)? {
+            let (body, _) = self
+                .post(&json!({"type":"candleSnapshot", "req":{
+                "coin": coin, "interval":"1m", "startTime":start, "endTime":end}}))
+                .await?;
+            bars.extend(minute_page(&body, &coin, start, end)?);
+        }
+        Ok(bars)
     }
+}
+
+fn candle_windows(start: u64, end: u64) -> anyhow::Result<impl Iterator<Item = (u64, u64)>> {
+    const MAX_WINDOW_MS: u64 = 3_000 * 60_000;
+    anyhow::ensure!(
+        start <= end && start.is_multiple_of(60_000) && end.is_multiple_of(60_000),
+        "expected complete UTC minutes"
+    );
+    Ok((start..end)
+        .step_by(usize::try_from(MAX_WINDOW_MS)?)
+        .map(move |first| (first, first.saturating_add(MAX_WINDOW_MS).min(end))))
 }
 
 fn minute_page(
@@ -126,6 +141,15 @@ fn minute_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_candle_queries_use_adjacent_bounded_windows() -> anyhow::Result<()> {
+        assert_eq!(
+            candle_windows(60_000, 180_120_000)?.collect::<Vec<_>>(),
+            [(60_000, 180_060_000), (180_060_000, 180_120_000)]
+        );
+        Ok(())
+    }
 
     #[test]
     fn minute_page_requires_one_matching_bar_for_every_minute() -> anyhow::Result<()> {
