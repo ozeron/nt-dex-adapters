@@ -33,6 +33,7 @@ use nautilus_common::{
 };
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_live::node::LiveNode;
+use nautilus_model::data::NautilusDataType;
 use nautilus_model::{
     data::{
         Data, FundingRateUpdate, HasTsInit, IndexPriceUpdate, MarkPriceUpdate, OrderBookDelta,
@@ -44,11 +45,13 @@ use nautilus_model::{
     orderbook::OrderBook,
     types::{Currency, Money},
 };
+use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 use nt_dex_txflow::{
     TXFLOW, config::TxflowDataClientConfig, factories::TxflowDataClientFactory,
     http::TxflowHttpClient, instrument_id,
 };
 use rust_decimal::Decimal;
+use std::ops::Range;
 
 const DEFAULT_MARKETS: [&str; 2] = ["BTC-USDC", "ETH-USDC"];
 const MINUTE_NS: u64 = 60_000_000_000;
@@ -427,6 +430,35 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn recording_minutes(
+    catalog: &ParquetDataCatalog,
+) -> anyhow::Result<BTreeMap<InstrumentId, Range<u64>>> {
+    let mut bounds = BTreeMap::<InstrumentId, (u64, u64)>::new();
+    for kind in [
+        NautilusDataType::OrderBookDelta,
+        NautilusDataType::QuoteTick,
+        NautilusDataType::TradeTick,
+        NautilusDataType::MarkPriceUpdate,
+        NautilusDataType::IndexPriceUpdate,
+        NautilusDataType::FundingRateUpdate,
+    ] {
+        let kind = kind.into();
+        for name in catalog.list_instruments(&kind)? {
+            let id: InstrumentId = name.parse()?;
+            anyhow::ensure!(id.venue.as_str() == TXFLOW, "unexpected venue for {id}");
+            for (start, end) in catalog.get_intervals(&kind, Some(&name))? {
+                let span = bounds.entry(id).or_insert((start, end));
+                span.0 = span.0.min(start);
+                span.1 = span.1.max(end);
+            }
+        }
+    }
+    Ok(bounds
+        .into_iter()
+        .map(|(id, (start, end))| (id, start.div_ceil(MINUTE_NS)..end / MINUTE_NS))
+        .collect())
+}
+
 #[expect(clippy::print_stdout, reason = "command-line report")]
 pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
     let mut catalog = crate::open_catalog(dir);
@@ -445,24 +477,21 @@ pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
             .checked_add(trade.size.as_decimal())
             .context("volume overflow")?;
     }
+    let coverage = recording_minutes(&catalog)?;
     anyhow::ensure!(
-        !by_minute.is_empty(),
+        !coverage.is_empty(),
         "no complete TxFlow market-minutes to compare"
     );
     let config = TxflowDataClientConfig::default();
     let http = TxflowHttpClient::new(&config.url_http, config.io_timeout_secs)?;
     let (_, specs) = http.instruments().await?;
     let mut all_match = true;
-    for (id, minutes) in &by_minute {
+    for (id, full) in coverage {
+        let minutes = by_minute.entry(id).or_default();
         let spec = specs
             .iter()
-            .find(|spec| spec.id == *id)
+            .find(|spec| spec.id == id)
             .with_context(|| format!("{id} is no longer listed"))?;
-        let (Some(&first), Some(&last)) = (minutes.keys().next(), minutes.keys().next_back())
-        else {
-            continue;
-        };
-        let full = (first.saturating_add(1))..last;
         if full.is_empty() {
             println!("  {id}: no complete minute to reconcile");
             all_match = false;
@@ -525,6 +554,24 @@ mod tests {
         enums::OrderSide,
         types::{Price, Quantity},
     };
+
+    #[test]
+    fn mark_only_market_uses_full_receipt_minutes() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let catalog = crate::open_catalog(temp.path().to_str().context("catalog path")?);
+        let id = instrument_id("ETH-USDC")?;
+        let marks = [MINUTE_NS, 190_000_000_000].map(|ts| {
+            Data::MarkPrice(MarkPriceUpdate::new(
+                id,
+                Price::from("10"),
+                ts.into(),
+                ts.into(),
+            ))
+        });
+        catalog.write_data_enum(&marks, None, None, None)?;
+        assert_eq!(recording_minutes(&catalog)?.get(&id), Some(&(1..3)));
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn empty_recording_cannot_match_the_venue() -> anyhow::Result<()> {
