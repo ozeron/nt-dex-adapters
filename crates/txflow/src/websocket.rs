@@ -354,7 +354,6 @@ impl Stream {
         if !demand.contains(&(Channel::Depth, spec.id)) {
             return Ok(Vec::new());
         }
-        book.last_frame = Instant::now();
         if !depth.is_snapshot() {
             match book.last_seq {
                 None => return Ok(Vec::new()),
@@ -375,6 +374,7 @@ impl Stream {
         match depth.deltas(spec, received) {
             Ok(batch) => {
                 book.last_seq = Some(depth.seq);
+                book.last_frame = Instant::now();
                 Ok(batch
                     .map(|batch| Data::BookDeltas(Box::new(batch)))
                     .into_iter()
@@ -544,6 +544,34 @@ mod tests {
                 return Ok(value);
             }
         }
+    }
+
+    #[test]
+    fn rejected_delta_cannot_refresh_snapshot_deadline() -> anyhow::Result<()> {
+        let spec = btc()?;
+        let (sender, _events) = mpsc::unbounded_channel();
+        let (stream, _) = stream(String::new(), sender)?;
+        let demand = Demand::from([(Channel::Depth, spec.id)]);
+        let start = Instant::now();
+        let mut session = Session {
+            books: HashMap::from([(
+                1,
+                BookState {
+                    last_seq: None,
+                    last_frame: start,
+                },
+            )]),
+            resync: BTreeSet::new(),
+            awaiting_pong: false,
+        };
+        let raw = r#"{"coin":"BTC-USDC","id":1,"type":"delta","seq":11,"prevSeq":10,"levels":[[],[]],"time":10}"#;
+        assert!(
+            stream
+                .depth(raw, &demand, &mut session, 0.into())?
+                .is_empty()
+        );
+        assert_eq!(session.books.get(&1).context("book")?.last_frame, start);
+        Ok(())
     }
 
     #[tokio::test]
