@@ -1,0 +1,1 @@
+{"source":"wss://rpc.txflow.com/ws","channel":"bbo","ts_recv_ns":1795977355490427000,"raw":"{\"channel\":\"bbo\",\"data\":{\"coin\":\"1\",\"time\":1795977355152,\"bbo\":[{\"px\":\"60498.1\",\"sz\":\"0.2821\",\"n\":1},{\"px\":\"60498.8\",\"sz\":\"0.0004\",\"n\":2}],\"impactBuyPrice\":\"60498.1\",\"impactSellPrice\":\"60503.0\"}}"}
