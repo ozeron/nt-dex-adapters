@@ -408,13 +408,24 @@ impl Stream {
         recent: &mut RecentTrades,
         received: UnixNanos,
     ) -> anyhow::Result<Vec<Data>> {
-        let rows: Vec<WireTrade> = serde_json::from_str(data)?;
+        let rows: Vec<&RawValue> = serde_json::from_str(data)?;
         let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let index = row
+        for raw in rows {
+            let row: WireTrade = match serde_json::from_str(raw.get()) {
+                Ok(row) => row,
+                Err(error) => {
+                    log::warn!("TxFlow trade quarantined: {error}");
+                    continue;
+                }
+            };
+            let Some(spec) = row
                 .instrument_id
-                .context("TxFlow trade without instrumentId")?;
-            let spec = self.spec(index)?;
+                .and_then(|id| self.specs.get(&id))
+                .copied()
+            else {
+                log::warn!("Unknown TxFlow market on trade {}", row.tid);
+                continue;
+            };
             if !demand.contains(&(Channel::Trades, spec.id)) {
                 continue;
             }
@@ -639,9 +650,9 @@ mod tests {
                 "sz":"0.0001","time":1,"hash":"0x","tid":tid,"users":["0xa","0xb"]})
         };
         let frames = vec![
-            json!({"channel":"trades","data":[trade(1, "60000.0"), trade(2, "60000.05")]}),
+            json!({"channel":"trades","data":[trade(1, "60000.0"), {"tid":"bad row"}, trade(2, "60000.05")]}),
             json!({"channel":"trades","data":[trade(1, "60000.0")]}),
-            json!({"channel":"trades","data":[trade(3, "60000.1")]}),
+            json!({"channel":"trades","data":[{"instrumentId":9999, "coin":"UNKNOWN-USDC", "tid":99, "side":"A", "px":"1", "sz":"1", "time":1,"hash":"0x"},trade(3, "60000.1")]}),
         ];
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await?;
