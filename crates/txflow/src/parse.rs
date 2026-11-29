@@ -111,7 +111,8 @@ pub fn instruments(
             "TxFlow name and currency pair differ for {id}"
         );
         anyhow::ensure!(
-            row.price_tick == row.price_precision,
+            Decimal::from_str_exact(&row.price_tick)?
+                == Decimal::from_str_exact(&row.price_precision)?,
             "TxFlow priceTick and pricePrecision differ for {id}"
         );
         let tick: Price = row.price_tick.parse().map_err(anyhow::Error::msg)?;
@@ -598,6 +599,17 @@ mod tests {
         };
         assert_eq!(doge.size_increment.to_string(), "10");
         assert_eq!(doge.price_increment.to_string(), "0.00001");
+        Ok(())
+    }
+
+    #[test]
+    fn equivalent_decimal_spellings_describe_the_same_tick() -> anyhow::Result<()> {
+        let row: Capture = serde_json::from_str(include_str!("../test_data/perpMeta.jsonl"))?;
+        let mut meta: serde_json::Value = serde_json::from_str(&row.raw)?;
+        meta["data"]["universe"][0]["pricePrecision"] = serde_json::json!("0.10");
+        instruments(&serde_json::to_vec(&meta)?, row.ts_recv_ns)?;
+        meta["data"]["universe"][0]["pricePrecision"] = serde_json::json!("0.01");
+        assert!(instruments(&serde_json::to_vec(&meta)?, row.ts_recv_ns).is_err());
         Ok(())
     }
 
