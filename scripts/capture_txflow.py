@@ -3,6 +3,7 @@
 Each row carries `source`, `channel`, `ts_recv_ns` and the original text in `raw`.
 Usage: python3 scripts/capture_txflow.py out.jsonl.gz 1 2 --seconds 600
 Coins are perpMeta `index` values. Needs Python 3.11+ and `websockets>=14`.
+`activeAssetCtx` serves only the last coin subscribed on a socket; `allAssetCtxs` covers every market.
 """
 
 import argparse
@@ -45,6 +46,8 @@ async def run(args, archive):
                 for channel in WS_CHANNELS:
                     sub = {"type": channel, "coin": coin}
                     await socket.send(json.dumps({"method": "subscribe", "type": channel, "subscription": sub}))
+            sub = {"type": "allAssetCtxs"}
+            await socket.send(json.dumps({"method": "subscribe", "type": "allAssetCtxs", "subscription": sub}))
 
             async def pinger():
                 while True:
