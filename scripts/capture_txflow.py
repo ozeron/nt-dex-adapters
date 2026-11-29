@@ -9,6 +9,7 @@ Coins are perpMeta `index` values. Needs Python 3.11+ and `websockets>=14`.
 import argparse
 import asyncio
 import gzip
+import http.client
 import json
 import time
 import urllib.request
@@ -85,16 +86,23 @@ async def run(args, archive):
             finally:
                 ping_task.cancel()
 
+    async def poll(body):
+        url = f"https://{HOST}/info"
+        try:
+            raw = await asyncio.to_thread(post_info, body)
+        except (OSError, http.client.HTTPException) as error:
+            write(url, "interruption", repr(error), request=body)
+            return
+        write(url, f"rest-{body['type']}", raw, request=body)
+
     async def rest_poller():
         while True:
             for coin in args.coin:
                 for kind in ("l2Book", "activeAssetCtx", "trades"):
                     body = {"type": kind, "coin": coin}
-                    raw = await asyncio.to_thread(post_info, body)
-                    write(f"https://{HOST}/info", f"rest-{kind}", raw, request=body)
+                    await poll(body)
                 body = {"type": "marketTicker", "instrumentId": int(coin)}
-                raw = await asyncio.to_thread(post_info, body)
-                write(f"https://{HOST}/info", "rest-marketTicker", raw, request=body)
+                await poll(body)
             archive.flush()
             await asyncio.sleep(REST_EVERY_SECS)
 
@@ -108,9 +116,11 @@ async def run(args, archive):
             connection += 1
             await asyncio.sleep(1)
 
-    tasks = [node_ws_forever(), api_ws(), rest_poller()]
     try:
-        await asyncio.wait_for(asyncio.gather(*tasks), timeout=args.seconds)
+        async with asyncio.timeout(args.seconds), asyncio.TaskGroup() as group:
+            group.create_task(node_ws_forever())
+            group.create_task(api_ws())
+            group.create_task(rest_poller())
     except TimeoutError:
         pass
 
