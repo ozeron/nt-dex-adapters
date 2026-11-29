@@ -1,6 +1,7 @@
 //! Public `TxFlow` transport configuration.
 //! The gateway closes a socket that sends nothing for about 16 seconds, so the JSON ping
 //! interval must stay below that. `stale_book_secs` resubscribes a book that stopped updating.
+//! `instrument_status_poll_secs` sets how often `perpMeta` is read for halts and delistings.
 
 #[derive(Clone, Debug)]
 pub struct TxflowDataClientConfig {
@@ -10,6 +11,7 @@ pub struct TxflowDataClientConfig {
     pub heartbeat_secs: u64,
     pub pong_timeout_secs: u64,
     pub stale_book_secs: u64,
+    pub instrument_status_poll_secs: u64,
     pub debug_frames: bool,
 }
 
@@ -22,6 +24,7 @@ impl Default for TxflowDataClientConfig {
             heartbeat_secs: 10,
             pong_timeout_secs: 5,
             stale_book_secs: 60,
+            instrument_status_poll_secs: 60,
             debug_frames: false,
         }
     }
@@ -33,7 +36,8 @@ impl TxflowDataClientConfig {
             (1..=120).contains(&self.io_timeout_secs)
                 && (1..=15).contains(&self.heartbeat_secs)
                 && (1..=60).contains(&self.pong_timeout_secs)
-                && (1..=3600).contains(&self.stale_book_secs),
+                && (1..=3600).contains(&self.stale_book_secs)
+                && (1..=3600).contains(&self.instrument_status_poll_secs),
             "invalid TxFlow transport deadlines"
         );
         Ok(())

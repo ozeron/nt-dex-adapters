@@ -1,6 +1,9 @@
-//! Nautilus lifecycle, instrument requests, book snapshots and live subscription demand.
-//! `l2BookDepth` is fixed at 200 levels per side by the venue, so a requested depth is
-//! accepted and not enforced; consumers can cap the book they build.
+//! Nautilus lifecycle, requests and live subscription demand. Stream demand goes to the
+//! WebSocket task; instrument status and bars go to the REST poller. `l2BookDepth` is fixed at
+//! 200 levels per side by the venue, so a requested book depth is accepted and not enforced.
+//! `request_trades` returns at most the latest 300 REST trades, whose IDs differ from the node
+//! stream's. `request_bars` reads LAST EXTERNAL candles; without a start it reads `limit` bars
+//! (default 1,000) back from the end, and the interval still forming is left out.
 
 use std::{
     collections::HashMap,
@@ -19,16 +22,22 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            BookResponse, DataRequestFailed, DataResponse, InstrumentResponse, InstrumentsResponse,
-            RequestBookSnapshot, RequestInstrument, RequestInstruments, SubscribeBookDeltas,
-            SubscribeFundingRates, SubscribeIndexPrices, SubscribeMarkPrices, SubscribeQuotes,
-            SubscribeTrades, UnsubscribeBookDeltas, UnsubscribeFundingRates,
-            UnsubscribeIndexPrices, UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
+            BarsResponse, BookResponse, DataRequestFailed, DataResponse, InstrumentResponse,
+            InstrumentsResponse, RequestBars, RequestBookSnapshot, RequestInstrument,
+            RequestInstruments, RequestTrades, SubscribeBars, SubscribeBookDeltas,
+            SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices,
+            SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
+            TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
+            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrumentStatus,
+            UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
-use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{
+    UUID4, UnixNanos, datetime::datetime_to_unix_nanos, time::get_atomic_clock_realtime,
+};
 use nautilus_model::{
+    data::{BarType, DEPTH10_LEN},
     enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -40,21 +49,27 @@ use crate::{
     common::venue,
     config::TxflowDataClientConfig,
     http::TxflowHttpClient,
-    parse::TickSpec,
+    parse::{TickSpec, candle_interval},
+    poll::{Poller, Polls},
+    recovery::RECOVERY_DELAY,
     websocket::{Channel, Demand, Stream},
 };
+
+const DEFAULT_BARS: u64 = 1_000;
 
 #[derive(Debug)]
 struct Session {
     connected: Arc<AtomicBool>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
+    poller: JoinHandle<()>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancel.cancel();
         self.task.abort();
+        self.poller.abort();
     }
 }
 
@@ -66,6 +81,7 @@ pub struct TxflowDataClient {
     sender: EventSender<DataEvent>,
     specs: Arc<HashMap<InstrumentId, TickSpec>>,
     demand: watch::Sender<Demand>,
+    polls: watch::Sender<Polls>,
     session: Option<Session>,
 }
 
@@ -80,6 +96,7 @@ impl TxflowDataClient {
                 .context("TxFlow requires a Nautilus data sender")?,
             specs: Arc::default(),
             demand: watch::Sender::new(Demand::new()),
+            polls: watch::Sender::new(Polls::default()),
             session: None,
         })
     }
@@ -104,6 +121,23 @@ impl TxflowDataClient {
             let before = current.len();
             current.extend(ids.iter().map(|&id| (kind, id)));
             before != current.len()
+        });
+        Ok(())
+    }
+
+    fn spec(&self, id: InstrumentId) -> anyhow::Result<TickSpec> {
+        self.specs
+            .get(&id)
+            .copied()
+            .with_context(|| format!("unknown or delisted TxFlow instrument {id}"))
+    }
+
+    fn update_polls(&self, update: impl FnOnce(&mut Polls)) -> anyhow::Result<()> {
+        self.session()?;
+        self.polls.send_if_modified(|polls| {
+            let before = polls.clone();
+            update(polls);
+            *polls != before
         });
         Ok(())
     }
@@ -215,6 +249,7 @@ impl DataClient for TxflowDataClient {
 
     fn reset(&mut self) -> anyhow::Result<()> {
         self.demand.send_replace(Demand::new());
+        self.polls.send_replace(Polls::default());
         self.stop()
     }
 
@@ -249,16 +284,39 @@ impl DataClient for TxflowDataClient {
         let stream = Stream {
             connected: Arc::clone(&connected),
             config: self.config.clone(),
+            http: self.http.clone(),
+            recovery_delay: RECOVERY_DELAY,
             specs: specs.iter().map(|spec| (spec.index, *spec)).collect(),
             sender: self.sender.clone(),
             cancel: cancel.clone(),
         };
-        for (_, id) in self.demand.borrow().iter() {
+        let watched: Vec<InstrumentId> = {
+            let polls = self.polls.borrow();
+            polls
+                .status
+                .iter()
+                .copied()
+                .chain(polls.bars.iter().map(BarType::instrument_id))
+                .collect()
+        };
+        for id in self
+            .demand
+            .borrow()
+            .iter()
+            .map(|(_, id)| *id)
+            .chain(watched)
+        {
             anyhow::ensure!(
-                specs.iter().any(|spec| spec.id == *id),
+                specs.iter().any(|spec| spec.id == id),
                 "subscribed market {id} is no longer listed"
             );
         }
+        let poller = Poller {
+            http: self.http.clone(),
+            specs: specs.iter().map(|spec| (spec.id, *spec)).collect(),
+            sender: self.sender.clone(),
+            status_every: Duration::from_secs(self.config.instrument_status_poll_secs),
+        };
         let task = stream.connect_and_run(self.demand.subscribe()).await?;
         for instrument in instruments {
             self.sender
@@ -273,8 +331,9 @@ impl DataClient for TxflowDataClient {
             .into();
         self.session = Some(Session {
             connected,
-            cancel,
             task: get_runtime().spawn(task),
+            poller: get_runtime().spawn(poller.run(self.polls.subscribe(), cancel.clone())),
+            cancel,
         });
         Ok(())
     }
@@ -339,6 +398,153 @@ impl DataClient for TxflowDataClient {
 
     fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
         self.remove_demand(&cmd.instrument_ids, Channel::Depth)
+    }
+
+    fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cmd.book_type == BookType::L2_MBP,
+            "TxFlow depth requires L2 MBP"
+        );
+        anyhow::ensure!(
+            cmd.depth.is_none_or(|depth| depth.get() <= DEPTH10_LEN),
+            "TxFlow book depth is published as the top {DEPTH10_LEN} levels"
+        );
+        self.add_demand(&cmd.instrument_ids, Channel::Depth10)
+    }
+
+    fn unsubscribe_book_depth(&mut self, cmd: &UnsubscribeBookDepth) -> anyhow::Result<()> {
+        self.remove_demand(&cmd.instrument_ids, Channel::Depth10)
+    }
+
+    fn subscribe_instrument_status(
+        &mut self,
+        cmd: SubscribeInstrumentStatus,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !cmd.instrument_ids.is_empty(),
+            "TxFlow subscription has no instruments"
+        );
+        for &id in &cmd.instrument_ids {
+            self.spec(id)?;
+        }
+        self.update_polls(|polls| polls.status.extend(cmd.instrument_ids.iter().copied()))
+    }
+
+    fn unsubscribe_instrument_status(
+        &mut self,
+        cmd: &UnsubscribeInstrumentStatus,
+    ) -> anyhow::Result<()> {
+        self.polls.send_if_modified(|polls| {
+            let before = polls.status.len();
+            for id in &cmd.instrument_ids {
+                polls.status.remove(id);
+            }
+            before != polls.status.len()
+        });
+        Ok(())
+    }
+
+    fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !cmd.bar_types.is_empty(),
+            "TxFlow subscription has no bar types"
+        );
+        for bar_type in &cmd.bar_types {
+            candle_interval(bar_type)?;
+            self.spec(bar_type.instrument_id())?;
+        }
+        self.update_polls(|polls| polls.bars.extend(cmd.bar_types.iter().copied()))
+    }
+
+    fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
+        self.polls.send_if_modified(|polls| {
+            let before = polls.bars.len();
+            for bar_type in &cmd.bar_types {
+                polls.bars.remove(bar_type);
+            }
+            before != polls.bars.len()
+        });
+        Ok(())
+    }
+
+    fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
+        let id = request.single_instrument_id()?;
+        let spec = self.spec(id)?;
+        let client = request.client_id.unwrap_or(self.client_id);
+        let (start, end) = (
+            datetime_to_unix_nanos(request.start),
+            datetime_to_unix_nanos(request.end),
+        );
+        let limit = request.limit.map(NonZeroUsize::get);
+        self.response(request.request_id, move |http| async move {
+            let mut trades: Vec<_> = http
+                .recent_trades(spec)
+                .await?
+                .into_iter()
+                .filter(|t| {
+                    start.is_none_or(|s| t.ts_event >= s) && end.is_none_or(|e| t.ts_event <= e)
+                })
+                .collect();
+            if let Some(limit) = limit {
+                trades.drain(..trades.len().saturating_sub(limit));
+            }
+            Ok(DataResponse::Trades(TradesResponse::new(
+                request.request_id,
+                client,
+                id,
+                trades,
+                start,
+                end,
+                now(),
+                request.params,
+            )))
+        })
+    }
+
+    fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
+        let bar_type = request.single_bar_type()?;
+        let (_, length) = candle_interval(&bar_type)?;
+        let spec = self.spec(bar_type.instrument_id())?;
+        let client = request.client_id.unwrap_or(self.client_id);
+        let (start, end) = (
+            datetime_to_unix_nanos(request.start),
+            datetime_to_unix_nanos(request.end),
+        );
+        let limit = request.limit.map(NonZeroUsize::get);
+        let end_ms = end.unwrap_or_else(now).as_u64() / 1_000_000;
+        let count = limit.map_or(DEFAULT_BARS, |n| u64::try_from(n).unwrap_or(u64::MAX));
+        let start_ms = start.map_or_else(
+            || end_ms.saturating_sub(count.saturating_add(1).saturating_mul(length)),
+            |s| s.as_u64() / 1_000_000,
+        );
+        anyhow::ensure!(
+            start_ms <= end_ms,
+            "TxFlow bar request ends before it starts"
+        );
+        self.response(request.request_id, move |http| async move {
+            let mut bars: Vec<_> = http
+                .bars(spec, bar_type, start_ms, end_ms, false)
+                .await?
+                .into_iter()
+                .filter(|bar| {
+                    let close = bar.ts_event.as_u64() / 1_000_000;
+                    close.saturating_sub(length) >= start_ms && close <= end_ms
+                })
+                .collect();
+            if let Some(limit) = limit {
+                bars.drain(..bars.len().saturating_sub(limit));
+            }
+            Ok(DataResponse::Bars(BarsResponse::new(
+                request.request_id,
+                client,
+                bar_type,
+                bars,
+                start,
+                end,
+                now(),
+                request.params,
+            )))
+        })
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {

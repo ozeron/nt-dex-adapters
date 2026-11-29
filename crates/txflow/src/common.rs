@@ -1,4 +1,4 @@
-//! Native market identity and exact decimal parsing on venue increments.
+//! Native market identity and exact decimal parsing on venue increments. Candle volume may be zero.
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
@@ -46,6 +46,13 @@ pub(crate) fn price(value: &str, tick: Price) -> anyhow::Result<Price> {
 pub(crate) fn size(value: &str, lot: Quantity) -> anyhow::Result<Quantity> {
     let decimal = on_step(value, lot.as_decimal(), "size")?;
     Quantity::from_decimal_dp(decimal, lot.precision).context("invalid TxFlow quantity")
+}
+
+pub(crate) fn volume(value: &str, lot: Quantity) -> anyhow::Result<Quantity> {
+    if Decimal::from_str_exact(value)?.is_zero() {
+        return Ok(Quantity::zero(lot.precision));
+    }
+    size(value, lot)
 }
 
 pub(crate) fn millis(value: u64) -> anyhow::Result<UnixNanos> {

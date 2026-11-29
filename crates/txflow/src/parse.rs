@@ -16,16 +16,24 @@
 //! - Funding is published in percent per hourly settlement, so `0.00125` becomes `0.0000125`.
 //!   Mark and oracle prices keep their exact decimals at `FIXED_PRECISION`.
 //! - `candles` reads `candleSnapshot` trade counts and base volume as the venue's own statistic.
-use std::collections::HashSet;
+//!   `bars` turns the same rows into LAST EXTERNAL bars stamped at the interval close; the row
+//!   still forming has a close after the reply time and is dropped. Quiet intervals arrive as
+//!   flat rows with zero volume and are kept.
+//! - `statuses` maps `perpMeta` with delisted rows: `delisted` is not available for trading,
+//!   `haltTrading` is a halt, anything else is trading.
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{
-        BookOrder, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, OrderBookDelta,
-        OrderBookDeltas, QuoteTick, TradeTick,
+        Bar, BarType, BookOrder, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate,
+        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
     },
-    enums::{AggressorSide, BookAction, BookType, OrderSide, RecordFlag},
+    enums::{
+        AggregationSource, AggressorSide, BarAggregation, BookAction, BookType, MarketStatusAction,
+        OrderSide, PriceType, RecordFlag,
+    },
     identifiers::{InstrumentId, Symbol, TradeId},
     instruments::{CryptoPerpetual, InstrumentAny},
     orderbook::OrderBook,
@@ -34,7 +42,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::common::{instrument_id, millis, price, size};
+use crate::common::{instrument_id, millis, price, size, volume};
 
 pub const FUNDING_INTERVAL_MINS: u16 = 60;
 
@@ -80,6 +88,8 @@ struct PerpRow {
     max_limit_order_size: Option<u64>,
     #[serde(default)]
     delisted: bool,
+    #[serde(default)]
+    halt_trading: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,6 +171,26 @@ pub fn instruments(
     Ok((out, specs))
 }
 
+pub fn statuses(body: &[u8]) -> anyhow::Result<HashMap<u64, MarketStatusAction>> {
+    let meta: PerpMeta = info_data(body)?;
+    let mut out = HashMap::new();
+    for row in meta.universe {
+        let action = if row.delisted {
+            MarketStatusAction::NotAvailableForTrading
+        } else if row.halt_trading {
+            MarketStatusAction::Halt
+        } else {
+            MarketStatusAction::Trading
+        };
+        anyhow::ensure!(
+            out.insert(row.index, action).is_none(),
+            "duplicate TxFlow index {}",
+            row.index
+        );
+    }
+    Ok(out)
+}
+
 fn lot_from_decimals(decimals: i32) -> anyhow::Result<Decimal> {
     if let Ok(scale) = u32::try_from(decimals) {
         anyhow::ensure!(scale <= 18, "TxFlow szDecimals {decimals} out of range");
@@ -205,11 +235,13 @@ const F_SNAPSHOT: u8 = RecordFlag::F_SNAPSHOT as u8;
 #[expect(clippy::as_conversions, reason = "fieldless enum to its u8 repr")]
 const F_LAST: u8 = RecordFlag::F_LAST as u8;
 
+pub type Counted = (BookOrder, u32);
+
 fn ordered(
     spec: TickSpec,
     levels: &[Vec<Level<'_>>; 2],
     zero_ok: bool,
-) -> anyhow::Result<Vec<BookOrder>> {
+) -> anyhow::Result<Vec<Counted>> {
     let mut orders = Vec::with_capacity(levels[0].len().saturating_add(levels[1].len()));
     for (side, rows) in [(OrderSide::Buy, &levels[0]), (OrderSide::Sell, &levels[1])] {
         let mut previous = None;
@@ -236,35 +268,40 @@ fn ordered(
             } else {
                 size(level.sz, spec.lot)?
             };
-            orders.push(BookOrder::new(side, px, qty, 0));
+            let count = u32::try_from(level.n).context("TxFlow level count overflow")?;
+            orders.push((BookOrder::new(side, px, qty, 0), count));
         }
+    }
+    Ok(orders)
+}
+
+fn snapshot_levels(spec: TickSpec, levels: &[Vec<Level<'_>>; 2]) -> anyhow::Result<Vec<Counted>> {
+    let orders = ordered(spec, levels, false)?;
+    if let (Some(bid), Some(ask)) = (
+        orders.iter().find(|o| o.0.side == Some(OrderSide::Buy)),
+        orders.iter().find(|o| o.0.side == Some(OrderSide::Sell)),
+    ) {
+        anyhow::ensure!(
+            bid.0.price < ask.0.price,
+            "crossed TxFlow snapshot for {}",
+            spec.id
+        );
     }
     Ok(orders)
 }
 
 fn snapshot_deltas(
     spec: TickSpec,
-    levels: &[Vec<Level<'_>>; 2],
+    orders: &[Counted],
     sequence: u64,
     event: UnixNanos,
     received: UnixNanos,
 ) -> anyhow::Result<OrderBookDeltas> {
-    let orders = ordered(spec, levels, false)?;
-    if let (Some(bid), Some(ask)) = (
-        orders.iter().find(|o| o.side == Some(OrderSide::Buy)),
-        orders.iter().find(|o| o.side == Some(OrderSide::Sell)),
-    ) {
-        anyhow::ensure!(
-            bid.price < ask.price,
-            "crossed TxFlow snapshot for {}",
-            spec.id
-        );
-    }
     let mut deltas = Vec::with_capacity(orders.len().saturating_add(1));
     let mut clear = OrderBookDelta::clear(spec.id, sequence, event, received);
     clear.flags = F_SNAPSHOT;
     deltas.push(clear);
-    for order in orders {
+    for &(order, _) in orders {
         deltas.push(OrderBookDelta::new_checked(
             spec.id,
             BookAction::Add,
@@ -291,22 +328,41 @@ impl WireDepth<'_> {
         spec: TickSpec,
         received: UnixNanos,
     ) -> anyhow::Result<Option<OrderBookDeltas>> {
+        self.batch(spec, &self.levels(spec)?, received)
+    }
+
+    pub fn levels(&self, spec: TickSpec) -> anyhow::Result<Vec<Counted>> {
         anyhow::ensure!(
             self.id == spec.index,
             "wrong TxFlow book instrument {}",
             self.id
         );
-        let event = millis(self.time)?;
         match self.kind {
             DepthKind::Snapshot => {
                 anyhow::ensure!(self.prev_seq.is_none(), "TxFlow snapshot with prevSeq");
-                snapshot_deltas(spec, &self.levels, self.seq, event, received).map(Some)
+                snapshot_levels(spec, &self.levels)
             }
             DepthKind::Delta => {
                 anyhow::ensure!(self.prev_seq.is_some(), "TxFlow delta without prevSeq");
-                let orders = ordered(spec, &self.levels, true)?;
+                ordered(spec, &self.levels, true)
+            }
+        }
+    }
+
+    pub fn batch(
+        &self,
+        spec: TickSpec,
+        orders: &[Counted],
+        received: UnixNanos,
+    ) -> anyhow::Result<Option<OrderBookDeltas>> {
+        let event = millis(self.time)?;
+        match self.kind {
+            DepthKind::Snapshot => {
+                snapshot_deltas(spec, orders, self.seq, event, received).map(Some)
+            }
+            DepthKind::Delta => {
                 let mut deltas = Vec::with_capacity(orders.len());
-                for order in orders {
+                for &(order, _) in orders {
                     let action = if order.size.is_zero() {
                         BookAction::Delete
                     } else {
@@ -365,6 +421,8 @@ pub struct WireTrade<'a> {
     pub time: u64,
     pub tid: u64,
     pub hash: &'a str,
+    #[serde(default, borrow)]
+    pub users: Vec<&'a str>,
 }
 
 impl WireTrade<'_> {
@@ -389,6 +447,26 @@ impl WireTrade<'_> {
             received,
         )
     }
+}
+
+pub fn rest_trades(
+    body: &[u8],
+    spec: TickSpec,
+    received: UnixNanos,
+) -> anyhow::Result<Vec<TradeTick>> {
+    let rows: Vec<WireTrade> = info_data(body)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        anyhow::ensure!(
+            row.instrument_id == Some(spec.index),
+            "TxFlow REST trades for {:?} do not belong to {}",
+            row.instrument_id,
+            spec.id
+        );
+        out.push(row.tick(spec, received)?);
+    }
+    out.sort_by_key(|tick| tick.ts_event);
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]
@@ -495,7 +573,8 @@ pub fn rest_book(body: &[u8], spec: TickSpec, depth: Option<usize>) -> anyhow::R
         }
     }
     let event = millis(book.time)?;
-    let deltas = snapshot_deltas(spec, &book.levels, 0, event, event)?;
+    let orders = snapshot_levels(spec, &book.levels)?;
+    let deltas = snapshot_deltas(spec, &orders, 0, event, event)?;
     let mut out = OrderBook::new(spec.id, BookType::L2_MBP);
     out.apply_deltas(&deltas)?;
     Ok(out)
@@ -520,6 +599,109 @@ struct WireCandle {
     close: u64,
     n: u64,
     v: String,
+    #[serde(default)]
+    o: String,
+    #[serde(default)]
+    h: String,
+    #[serde(default)]
+    l: String,
+    #[serde(default)]
+    c: String,
+}
+
+pub const CANDLE_INTERVALS: [(&str, u64); 11] = [
+    ("1m", 60_000),
+    ("3m", 180_000),
+    ("5m", 300_000),
+    ("15m", 900_000),
+    ("30m", 1_800_000),
+    ("1h", 3_600_000),
+    ("2h", 7_200_000),
+    ("4h", 14_400_000),
+    ("8h", 28_800_000),
+    ("12h", 43_200_000),
+    ("1d", 86_400_000),
+];
+
+pub fn candle_interval(bar_type: &BarType) -> anyhow::Result<(&'static str, u64)> {
+    let spec = bar_type.spec();
+    anyhow::ensure!(
+        bar_type.is_standard()
+            && bar_type.aggregation_source() == AggregationSource::External
+            && spec.price_type == PriceType::Last,
+        "TxFlow serves LAST EXTERNAL candles only, not {bar_type}"
+    );
+    let unit = match spec.aggregation {
+        BarAggregation::Minute => 60_000,
+        BarAggregation::Hour => 3_600_000,
+        BarAggregation::Day => 86_400_000,
+        _ => anyhow::bail!("TxFlow has no candle for {bar_type}"),
+    };
+    let length = u64::try_from(spec.step.get())
+        .ok()
+        .and_then(|step| step.checked_mul(unit));
+    CANDLE_INTERVALS
+        .iter()
+        .find(|(_, ms)| Some(*ms) == length)
+        .copied()
+        .with_context(|| format!("TxFlow has no candle for {bar_type}"))
+}
+
+pub fn interval_open(ms: u64, length: u64) -> u64 {
+    ms.saturating_sub(ms.checked_rem(length).unwrap_or(0))
+}
+
+pub fn bars(
+    body: &[u8],
+    spec: TickSpec,
+    bar_type: BarType,
+    replied: UnixNanos,
+    received: Option<UnixNanos>,
+) -> anyhow::Result<Vec<Bar>> {
+    let (interval, length) = candle_interval(&bar_type)?;
+    let coin = spec.index.to_string();
+    let rows: Vec<WireCandle> = info_data(body)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        anyhow::ensure!(
+            row.s == coin && row.i == interval && row.t.is_multiple_of(length),
+            "TxFlow candle {} {} at {} does not fit {bar_type}",
+            row.s,
+            row.i,
+            row.t
+        );
+        let end = row
+            .t
+            .checked_add(length)
+            .context("TxFlow candle time overflow")?;
+        anyhow::ensure!(
+            row.close.checked_add(1) == Some(end),
+            "TxFlow candle close {} does not end {bar_type} at {}",
+            row.close,
+            row.t
+        );
+        let event = millis(end)?;
+        if event > replied {
+            continue;
+        }
+        out.push(Bar::new_checked(
+            bar_type,
+            price(&row.o, spec.tick)?,
+            price(&row.h, spec.tick)?,
+            price(&row.l, spec.tick)?,
+            price(&row.c, spec.tick)?,
+            volume(&row.v, spec.lot)?,
+            event,
+            received.unwrap_or(event),
+        )?);
+    }
+    out.sort_unstable_by_key(|bar| bar.ts_event);
+    anyhow::ensure!(
+        out.windows(2)
+            .all(|pair| matches!(pair, [a, b] if a.ts_event < b.ts_event)),
+        "duplicate TxFlow candle for {bar_type}"
+    );
+    Ok(out)
 }
 
 pub fn candles(body: &[u8]) -> anyhow::Result<Vec<CandleStat>> {
@@ -870,6 +1052,131 @@ mod tests {
         assert!(rest_book(&serde_json::to_vec(&reply)?, spec, None).is_ok());
         reply["code"] = serde_json::json!(1);
         assert!(rest_book(&serde_json::to_vec(&reply)?, spec, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn candles_become_closed_last_external_bars() -> anyhow::Result<()> {
+        let spec = btc_spec()?;
+        let row: Capture =
+            serde_json::from_str(include_str!("../test_data/rest-candleSnapshot.jsonl"))?;
+        let bar_type: BarType = "BTC-USDC.TXFLOW-1-MINUTE-LAST-EXTERNAL"
+            .parse()
+            .map_err(anyhow::Error::msg)?;
+        let rows: serde_json::Value = serde_json::from_str(&row.raw)?;
+        let first = &rows["data"][0];
+        let open = first["t"].as_u64().context("open")?;
+        let all = bars(
+            row.raw.as_bytes(),
+            spec,
+            bar_type,
+            UnixNanos::from(u64::MAX),
+            None,
+        )?;
+        assert_eq!(all.len(), rows["data"].as_array().context("rows")?.len());
+        let bar = all.first().context("bar")?;
+        assert_eq!(bar.ts_event, millis(open + 60_000)?);
+        assert_eq!(bar.ts_init, bar.ts_event);
+        assert_eq!(
+            bar.open.as_decimal(),
+            Decimal::from_str_exact(first["o"].as_str().context("o")?)?
+        );
+        assert_eq!(
+            bar.close.as_decimal(),
+            Decimal::from_str_exact(first["c"].as_str().context("c")?)?
+        );
+        let cut = bars(
+            row.raw.as_bytes(),
+            spec,
+            bar_type,
+            bar.ts_event,
+            Some(7.into()),
+        )?;
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut.first().map(|bar| bar.ts_init), Some(7.into()));
+        let hour: BarType = "BTC-USDC.TXFLOW-1-HOUR-LAST-EXTERNAL"
+            .parse()
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(candle_interval(&hour)?, ("1h", 3_600_000));
+        assert!(
+            bars(
+                row.raw.as_bytes(),
+                spec,
+                hour,
+                UnixNanos::from(u64::MAX),
+                None
+            )
+            .is_err()
+        );
+        for unsupported in [
+            "BTC-USDC.TXFLOW-2-MINUTE-LAST-EXTERNAL",
+            "BTC-USDC.TXFLOW-1-MINUTE-MID-EXTERNAL",
+            "BTC-USDC.TXFLOW-1-MINUTE-LAST-INTERNAL",
+            "BTC-USDC.TXFLOW-100-TICK-LAST-EXTERNAL",
+        ] {
+            let bar_type: BarType = unsupported.parse().map_err(anyhow::Error::msg)?;
+            assert!(candle_interval(&bar_type).is_err(), "{unsupported}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_candle_keeps_zero_volume() -> anyhow::Result<()> {
+        let spec = btc_spec()?;
+        let bar_type: BarType = "BTC-USDC.TXFLOW-1-MINUTE-LAST-EXTERNAL"
+            .parse()
+            .map_err(anyhow::Error::msg)?;
+        let body = r#"{"success":true,"code":0,"data":[{"t":60000,"T":119999,"o":"10.0","h":"10.0","l":"10.0","c":"10.0","v":"0","n":0,"s":"1","i":"1m"}]}"#;
+        let quiet = bars(
+            body.as_bytes(),
+            spec,
+            bar_type,
+            UnixNanos::from(u64::MAX),
+            None,
+        )?;
+        assert!(quiet.first().is_some_and(|bar| bar.volume.is_zero()));
+        Ok(())
+    }
+
+    #[test]
+    fn perp_meta_flags_become_market_status() -> anyhow::Result<()> {
+        let row: Capture = serde_json::from_str(include_str!("../test_data/perpMeta.jsonl"))?;
+        let mut meta: serde_json::Value = serde_json::from_str(&row.raw)?;
+        let rows = meta["data"]["universe"]
+            .as_array_mut()
+            .context("universe")?;
+        rows[0]["haltTrading"] = serde_json::json!(true);
+        rows[1]["haltTrading"] = serde_json::json!(true);
+        rows[1]["delisted"] = serde_json::json!(true);
+        let (halted, delisted, open) = (
+            rows[0]["index"].as_u64().context("index")?,
+            rows[1]["index"].as_u64().context("index")?,
+            rows[2]["index"].as_u64().context("index")?,
+        );
+        let found = statuses(&serde_json::to_vec(&meta)?)?;
+        assert_eq!(found.get(&halted), Some(&MarketStatusAction::Halt));
+        assert_eq!(
+            found.get(&delisted),
+            Some(&MarketStatusAction::NotAvailableForTrading)
+        );
+        assert_eq!(found.get(&open), Some(&MarketStatusAction::Trading));
+        Ok(())
+    }
+
+    #[test]
+    fn rest_trades_keep_rest_ids_in_time_order() -> anyhow::Result<()> {
+        let spec = btc_spec()?;
+        let body = r#"{"success":true,"code":0,"data":[
+            {"coin":"BTC","instrumentId":1,"side":"A","px":"60000.0","sz":"0.0010","time":20,"hash":"0x2","tid":400000000000002,"users":[]},
+            {"coin":"BTC","instrumentId":1,"side":"B","px":"60000.1","sz":"0.0020","time":10,"hash":"0x1","tid":400000000000001,"users":[]}]}"#;
+        let trades = rest_trades(body.as_bytes(), spec, 5.into())?;
+        let ids: Vec<_> = trades.iter().map(|t| t.trade_id.to_string()).collect();
+        assert_eq!(ids, ["400000000000001", "400000000000002"]);
+        let wrong = body.replace(
+            r#""instrumentId":1,"side":"A""#,
+            r#""instrumentId":2,"side":"A""#,
+        );
+        assert!(rest_trades(wrong.as_bytes(), spec, 5.into()).is_err());
         Ok(())
     }
 

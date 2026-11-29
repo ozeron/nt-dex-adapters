@@ -1,12 +1,19 @@
-//! Anonymous `TxFlow` `POST /info` reads: listings, a one-off book and one-minute candle statistics
-//! (`[start_ms, end_ms)`) used to reconcile recorded trade counts. Cloudflare in front of the API
-//! rejects requests without a User-Agent, so one is always sent.
+//! Anonymous `TxFlow` `POST /info` reads: listings and their trading status, a one-off book, the
+//! latest 300 trades of one market, candles as bars, and one-minute candle statistics
+//! (`[start_ms, end_ms)`) used to reconcile recorded trade counts. Candle reads are split into
+//! windows of at most 3,000 intervals. Cloudflare in front of the API rejects requests without a
+//! User-Agent, so one is always sent.
 
 use std::collections::HashMap;
 
 use anyhow::Context;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_model::{instruments::InstrumentAny, orderbook::OrderBook};
+use nautilus_model::{
+    data::{Bar, BarType, TradeTick},
+    enums::MarketStatusAction,
+    instruments::InstrumentAny,
+    orderbook::OrderBook,
+};
 use nautilus_network::http::HttpClient;
 use serde_json::json;
 use url::Url;
@@ -71,6 +78,52 @@ impl TxflowHttpClient {
         parse::instruments(&body, received)
     }
 
+    pub async fn statuses(&self) -> anyhow::Result<HashMap<u64, MarketStatusAction>> {
+        let (body, _) = self
+            .post(&json!({"type": "perpMeta", "includeDelisted": true}))
+            .await?;
+        parse::statuses(&body)
+    }
+
+    pub(crate) async fn recent_trades_raw(
+        &self,
+        index: u64,
+    ) -> anyhow::Result<(Vec<u8>, UnixNanos)> {
+        self.post(&json!({"type": "trades", "coin": index.to_string()}))
+            .await
+    }
+
+    pub async fn recent_trades(&self, spec: TickSpec) -> anyhow::Result<Vec<TradeTick>> {
+        let (body, received) = self.recent_trades_raw(spec.index).await?;
+        parse::rest_trades(&body, spec, received)
+    }
+
+    pub async fn bars(
+        &self,
+        spec: TickSpec,
+        bar_type: BarType,
+        start_ms: u64,
+        end_ms: u64,
+        live: bool,
+    ) -> anyhow::Result<Vec<Bar>> {
+        let (interval, length) = parse::candle_interval(&bar_type)?;
+        let first = parse::interval_open(start_ms, length);
+        let mut bars: Vec<Bar> = Vec::new();
+        for (start, end) in windows(first, end_ms.max(first), length)? {
+            let (body, received) = self
+                .post(&json!({"type":"candleSnapshot", "req":{
+                "coin": spec.index.to_string(), "interval": interval, "startTime": start, "endTime": end}}))
+                .await?;
+            let page = parse::bars(&body, spec, bar_type, received, live.then_some(received))?;
+            let after = bars.last().map(|last| last.ts_event);
+            bars.extend(
+                page.into_iter()
+                    .filter(|bar| after.is_none_or(|last| bar.ts_event > last)),
+            );
+        }
+        Ok(bars)
+    }
+
     pub async fn book(&self, spec: TickSpec, depth: Option<usize>) -> anyhow::Result<OrderBook> {
         anyhow::ensure!(depth != Some(0), "TxFlow REST depth must be positive");
         let (body, _) = self
@@ -99,14 +152,20 @@ impl TxflowHttpClient {
 }
 
 fn candle_windows(start: u64, end: u64) -> anyhow::Result<impl Iterator<Item = (u64, u64)>> {
-    const MAX_WINDOW_MS: u64 = 3_000 * 60_000;
     anyhow::ensure!(
         start <= end && start.is_multiple_of(60_000) && end.is_multiple_of(60_000),
         "expected complete UTC minutes"
     );
+    windows(start, end, 60_000)
+}
+
+fn windows(start: u64, end: u64, length: u64) -> anyhow::Result<impl Iterator<Item = (u64, u64)>> {
+    let span = length
+        .checked_mul(3_000)
+        .context("TxFlow candle window overflow")?;
     Ok((start..end)
-        .step_by(usize::try_from(MAX_WINDOW_MS)?)
-        .map(move |first| (first, first.saturating_add(MAX_WINDOW_MS).min(end))))
+        .step_by(usize::try_from(span)?)
+        .map(move |first| (first, first.saturating_add(span).min(end))))
 }
 
 fn minute_page(
