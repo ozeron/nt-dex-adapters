@@ -4592,6 +4592,7 @@ dependencies = [
  "nautilus-model",
  "nautilus-persistence",
  "nt-dex-aster",
+ "nt-dex-grvt",
  "nt-dex-ondo-perps",
  "nt-dex-qfex",
  "nt-dex-variational",

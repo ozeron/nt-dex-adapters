@@ -90,6 +90,13 @@ impl ReferenceFeeds {
         (actor, verified)
     }
 
+    fn client(&self) -> ClientId {
+        self.ids.first().map_or_else(
+            || ClientId::from(QFEX),
+            |id| ClientId::new(id.venue.as_str()),
+        )
+    }
+
     fn check(&mut self, actual: &Data) -> anyhow::Result<()> {
         let Some(expected) = &mut self.expected else {
             return Ok(());
@@ -127,7 +134,7 @@ impl ReferenceFeeds {
 
 impl DataActor for ReferenceFeeds {
     fn on_start(&mut self) -> anyhow::Result<()> {
-        let client = Some(ClientId::from(QFEX));
+        let client = Some(self.client());
         self.subscribe_mark_prices(self.ids.clone(), client, None);
         self.subscribe_index_prices(self.ids.clone(), client, None);
         self.subscribe_funding_rates(self.ids.clone(), client, None);
@@ -138,7 +145,7 @@ impl DataActor for ReferenceFeeds {
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
-        let client = Some(ClientId::from(QFEX));
+        let client = Some(self.client());
         self.unsubscribe_mark_prices(self.ids.clone(), client, None);
         self.unsubscribe_index_prices(self.ids.clone(), client, None);
         self.unsubscribe_funding_rates(self.ids.clone(), client, None);

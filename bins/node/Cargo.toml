@@ -19,6 +19,7 @@ nautilus-live = { workspace = true, features = ["streaming"] }
 nautilus-model.workspace = true
 nautilus-persistence.workspace = true
 nt-dex-qfex = { path = "../../crates/qfex" }
+nt-dex-grvt = { path = "../../crates/grvt" }
 nt-dex-aster = { path = "../../crates/aster" }
 nt-dex-ondo-perps = { path = "../../crates/ondo-perps" }
 serde = { version = "1", features = ["derive"] }

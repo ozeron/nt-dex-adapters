@@ -9,10 +9,12 @@
 //! - `record-ondo`, `import-ondo-trades` and `replay-ondo` cover Ondo market data.
 //! - `record-variational` records Omni perpetual mark observations.
 //! - `replay-variational` replays catalog marks through a data-only backtest.
+//! - `record-grvt`, `replay-grvt` and `reconcile-grvt` cover GRVT public market data.
 //! - `summary <catalog-dir>` prints what a catalog holds.
 
 #![expect(clippy::print_stdout, reason = "command-line tool reporting results")]
 
+mod grvt;
 mod ondo;
 mod qfex;
 mod record;
@@ -44,6 +46,9 @@ const USAGE: &str = "usage:
   nt-dex-node replay-ondo <catalog-dir>
   nt-dex-node record-variational <catalog-dir> [--minutes N] [--debug-frames] [--rest] [SYMBOL...]
   nt-dex-node replay-variational <catalog-dir> [YYYY-MM-DD]
+  nt-dex-node record-grvt <catalog-dir> [--seconds N] [--debug-frames] [SYMBOL...]
+  nt-dex-node replay-grvt <catalog-dir>
+  nt-dex-node reconcile-grvt <catalog-dir>
   nt-dex-node summary <catalog-dir>";
 
 fn open_catalog(dir: &str) -> ParquetDataCatalog {
@@ -257,6 +262,9 @@ async fn main() -> anyhow::Result<()> {
         ["qfex-book", symbol, depth] => qfex::book(symbol, Some(depth.parse()?)).await,
         ["record-qfex", dir, args @ ..] => qfex::record(dir, args).await,
         ["replay-qfex", dir] => ondo::replay_venue(dir, nt_dex_qfex::QFEX),
+        ["record-grvt", dir, args @ ..] => grvt::record(dir, args).await,
+        ["replay-grvt", dir] => ondo::replay_venue(dir, nt_dex_grvt::GRVT),
+        ["reconcile-grvt", dir] => grvt::reconcile(dir).await,
         ["record-ondo", catalog_dir, args @ ..] => ondo::record(catalog_dir, args).await,
         [
             "import-ondo-trades",
