@@ -265,10 +265,22 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
         crate::record::staged_files(Path::new(&staging))?.is_empty(),
         "unpromoted TxFlow files"
     );
+    verify_recorded_markets(dir, &ids)?;
     log::info!(
         "TxFlow recorder delivered {} events",
         delivered.load(Ordering::Relaxed)
     );
+    Ok(())
+}
+
+fn verify_recorded_markets(dir: &str, wanted: &BTreeSet<InstrumentId>) -> anyhow::Result<()> {
+    let recorded = recording_minutes(&crate::open_catalog(dir))?;
+    for id in wanted {
+        anyhow::ensure!(
+            recorded.contains_key(id),
+            "no recorded TxFlow market data for requested {id}"
+        );
+    }
     Ok(())
 }
 
@@ -582,6 +594,12 @@ mod tests {
         });
         catalog.write_data_enum(&marks, None, None, None)?;
         assert_eq!(recording_minutes(&catalog)?.get(&id), Some(&(1..3)));
+        let path = temp.path().to_str().context("catalog path")?;
+        verify_recorded_markets(path, &BTreeSet::from([id]))?;
+        assert!(
+            verify_recorded_markets(path, &BTreeSet::from([id, instrument_id("BTC-USDC")?]))
+                .is_err()
+        );
         Ok(())
     }
 
