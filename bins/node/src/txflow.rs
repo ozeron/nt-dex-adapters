@@ -102,23 +102,30 @@ fn same_detail(left: &Data, right: &Data) -> bool {
             a.ts_event == b.ts_event
                 && a.size == b.size
                 && a.price.precision == b.price.precision
+                && a.size.precision == b.size.precision
                 && a.aggressor_side == b.aggressor_side
         }
         (Data::Quote(a), Data::Quote(b)) => {
-            a.ts_event == b.ts_event && a.bid_size == b.bid_size && a.ask_size == b.ask_size
+            a.ts_event == b.ts_event
+                && a.bid_price.precision == b.bid_price.precision
+                && a.ask_price.precision == b.ask_price.precision
+                && a.bid_size.precision == b.bid_size.precision
+                && a.ask_size.precision == b.ask_size.precision
         }
         (Data::BookDeltas(a), Data::BookDeltas(b)) => {
             a.ts_event == b.ts_event
                 && a.deltas.len() == b.deltas.len()
                 && a.deltas.iter().zip(&b.deltas).all(|(x, y)| {
                     x == y
+                        && x.order.side == y.order.side
+                        && x.order.price.precision == y.order.price.precision
                         && x.order.price == y.order.price
                         && x.order.size == y.order.size
                         && x.order.size.precision == y.order.size.precision
                 })
         }
-        (Data::MarkPrice(a), Data::MarkPrice(b)) => a.ts_event == b.ts_event,
-        (Data::IndexPrice(a), Data::IndexPrice(b)) => a.ts_event == b.ts_event,
+        (Data::MarkPrice(a), Data::MarkPrice(b)) => a.value.precision == b.value.precision,
+        (Data::IndexPrice(a), Data::IndexPrice(b)) => a.value.precision == b.value.precision,
         (Data::FundingRate(a), Data::FundingRate(b)) => {
             a.ts_event == b.ts_event && a.next_funding_ns == b.next_funding_ns
         }
@@ -495,4 +502,47 @@ pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
         }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::{
+        data::BookOrder,
+        enums::OrderSide,
+        types::{Price, Quantity},
+    };
+
+    #[test]
+    fn replay_rejects_changed_book_side_and_precision() -> anyhow::Result<()> {
+        let id = instrument_id("BTC-USDC")?;
+        let delta = OrderBookDelta::new_checked(
+            id,
+            BookAction::Update,
+            BookOrder::new(
+                OrderSide::Buy,
+                Price::from("1.0"),
+                Quantity::from("1.00"),
+                0,
+            ),
+            crate::F_LAST,
+            10,
+            100.into(),
+            101.into(),
+        )?;
+        let batch = |row| -> anyhow::Result<_> {
+            Ok(Data::BookDeltas(Box::new(OrderBookDeltas::new_checked(
+                id,
+                vec![row],
+            )?)))
+        };
+        let original = batch(delta)?;
+        let mut changed = delta;
+        changed.order.side = Some(OrderSide::Sell);
+        assert!(!same_detail(&original, &batch(changed)?));
+        changed = delta;
+        changed.order.price = Price::from("1.00");
+        assert!(!same_detail(&original, &batch(changed)?));
+        Ok(())
+    }
 }
