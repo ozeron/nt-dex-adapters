@@ -1,7 +1,11 @@
 //! Trade continuity across reconnects. The node does not replay trades on subscribe, and REST
 //! `/info trades` gives the same fill a different `tid`, so fills are matched by content: time,
-//! side, price, size, transaction hash and both users. A `Mark` keeps, per market, the time of
-//! the last published trade (or of the subscription) and the fills already published at that time.
+//! side, price, size and both users, counted with repeats. The transaction hash is left out:
+//! REST may send it as null while the node always sends one, and a `TradeTick` does not carry
+//! it, so identical fills are interchangeable. A `Mark` keeps, per market, the time of the last
+//! published trade and the fills already published at that time. Until the first fill it holds
+//! the local subscription time; the first fill moves it to venue time, even backwards, so a
+//! clock ahead of the venue cannot hide fills.
 //! After a reconnect the stream holds new node trades for `RECOVERY_DELAY`, because REST listed
 //! fills 0.8 to 2.6 s after the node sent them. It then reads the latest 300 REST trades,
 //! publishes in time order those at or after the mark that were neither published nor held, and
@@ -29,7 +33,6 @@ pub(crate) struct TradeKey {
     buy: bool,
     px: Decimal,
     sz: Decimal,
-    hash: String,
     users: Vec<String>,
 }
 
@@ -40,7 +43,6 @@ impl TradeKey {
             buy: row.side == "B",
             px: Decimal::from_str_exact(row.px)?,
             sz: Decimal::from_str_exact(row.sz)?,
-            hash: row.hash.to_owned(),
             users: row.users.iter().map(|user| (*user).to_owned()).collect(),
         })
     }
@@ -49,6 +51,7 @@ impl TradeKey {
 #[derive(Debug, Default)]
 pub(crate) struct Mark {
     time: u64,
+    anchored: bool,
     at_time: HashMap<TradeKey, u32>,
     recovered: HashMap<TradeKey, u32>,
 }
@@ -72,7 +75,8 @@ impl Mark {
     }
 
     pub(crate) fn record(&mut self, key: &TradeKey) {
-        if key.time > self.time {
+        if !self.anchored || key.time > self.time {
+            self.anchored = true;
             self.time = key.time;
             self.at_time.clear();
         }
@@ -229,6 +233,34 @@ mod tests {
         assert_eq!(out.trades.len(), 2);
         assert!(mark.take_recovered(&key(200, "60000.1", "0x2")?));
         assert!(!mark.take_recovered(&key(200, "60000.1", "0x2")?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_rest_fill_without_a_hash_matches_its_node_copy() -> anyhow::Result<()> {
+        let spec = btc()?;
+        let mut mark = Mark::since(0);
+        mark.record(&key(100, "60000.0", "0x1")?);
+        let mut hashless = row(5001, 100, "60000.0", "0x1");
+        hashless["hash"] = serde_json::Value::Null;
+        let body =
+            json!({"success":true,"code":0,"data":[row(5002, 200, "60001.0", "0x2"), hashless]});
+        let out = backfill(&mut mark, &serde_json::to_vec(&body)?, spec, &[], 5.into())?;
+        let ids: Vec<_> = out.trades.iter().map(|t| t.trade_id.to_string()).collect();
+        assert_eq!(ids, ["5002"]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_fill_moves_a_local_subscription_mark_to_venue_time() -> anyhow::Result<()> {
+        let spec = btc()?;
+        let mut mark = Mark::since(105);
+        mark.record(&key(100, "60000.0", "0x1")?);
+        let body = json!({"success":true,"code":0,"data":[
+            row(5002, 104, "60001.0", "0x2"), row(5001, 100, "60000.0", "0x1")]});
+        let out = backfill(&mut mark, &serde_json::to_vec(&body)?, spec, &[], 5.into())?;
+        let ids: Vec<_> = out.trades.iter().map(|t| t.trade_id.to_string()).collect();
+        assert_eq!(ids, ["5002"]);
         Ok(())
     }
 

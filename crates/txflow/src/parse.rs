@@ -422,7 +422,8 @@ pub struct WireTrade<'a> {
     pub sz: &'a str,
     pub time: u64,
     pub tid: u64,
-    pub hash: &'a str,
+    #[serde(default, borrow)]
+    pub hash: Option<&'a str>,
     #[serde(default, borrow)]
     pub users: Vec<&'a str>,
 }
@@ -456,7 +457,8 @@ pub fn rest_trades(
     spec: TickSpec,
     received: UnixNanos,
 ) -> anyhow::Result<Vec<TradeTick>> {
-    let rows: Vec<WireTrade> = info_data(body)?;
+    let mut rows: Vec<WireTrade> = info_data(body)?;
+    rows.sort_by_key(|row| (row.time, row.tid));
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         anyhow::ensure!(
@@ -469,7 +471,6 @@ pub fn rest_trades(
         tick.ts_init = tick.ts_event;
         out.push(tick);
     }
-    out.sort_by_key(|tick| tick.ts_event);
     Ok(out)
 }
 
@@ -1182,6 +1183,19 @@ mod tests {
             r#""instrumentId":2,"side":"A""#,
         );
         assert!(rest_trades(wrong.as_bytes(), spec, 5.into()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rest_trades_order_same_millisecond_fills_by_tid_and_allow_null_hashes() -> anyhow::Result<()>
+    {
+        let spec = btc_spec()?;
+        let body = r#"{"success":true,"code":0,"data":[
+            {"coin":"BTC","instrumentId":1,"side":"A","px":"60000.0","sz":"0.0010","time":20,"hash":null,"tid":1002,"users":[]},
+            {"coin":"BTC","instrumentId":1,"side":"B","px":"60000.1","sz":"0.0020","time":20,"tid":1001,"users":[]}]}"#;
+        let trades = rest_trades(body.as_bytes(), spec, 5.into())?;
+        let ids: Vec<_> = trades.iter().map(|t| t.trade_id.to_string()).collect();
+        assert_eq!(ids, ["1001", "1002"]);
         Ok(())
     }
 
