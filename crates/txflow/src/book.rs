@@ -150,6 +150,10 @@ impl Ladder {
         Ok(Some(depth))
     }
 
+    pub(crate) fn forget_top(&mut self) {
+        self.top = None;
+    }
+
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }

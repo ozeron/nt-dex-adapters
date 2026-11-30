@@ -55,7 +55,7 @@ use crate::{
     websocket::{Channel, Demand, Stream},
 };
 
-const DEFAULT_BARS: u64 = 1_000;
+const DEFAULT_BARS: usize = 1_000;
 
 #[derive(Debug)]
 struct Session {
@@ -510,9 +510,12 @@ impl DataClient for TxflowDataClient {
             datetime_to_unix_nanos(request.start),
             datetime_to_unix_nanos(request.end),
         );
-        let limit = request.limit.map(NonZeroUsize::get);
+        let limit = request
+            .limit
+            .map(NonZeroUsize::get)
+            .or(start.is_none().then_some(DEFAULT_BARS));
         let end_ms = end.unwrap_or_else(now).as_u64() / 1_000_000;
-        let count = limit.map_or(DEFAULT_BARS, |n| u64::try_from(n).unwrap_or(u64::MAX));
+        let count = u64::try_from(limit.unwrap_or(DEFAULT_BARS)).unwrap_or(u64::MAX);
         let start_ms = start.map_or_else(
             || end_ms.saturating_sub(count.saturating_add(1).saturating_mul(length)),
             |s| s.as_u64() / 1_000_000,

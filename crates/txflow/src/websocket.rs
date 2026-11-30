@@ -4,8 +4,10 @@
 //! marks the book unsynced, drops further deltas, and resubscribes, which makes the node send a
 //! fresh snapshot at once. A book silent for `stale_book_secs` is resubscribed the same way.
 //! Each book goes through a `Ladder` that keeps the venue's 200-level window, and the same
-//! subscription feeds book deltas and top-ten depth. Mark, index and funding share one
-//! `allAssetCtxs` subscription (every market, about every three seconds). Trades are
+//! subscription feeds book deltas and top-ten depth. A deltas consumer joining a live book
+//! resubscribes it for a fresh snapshot; a depth consumer gets the next top ten. Mark, index
+//! and funding share one `allAssetCtxs` subscription (every market, about every three
+//! seconds). Trades are
 //! de-duplicated by venue `tid` (last 65,536) across reconnects, and trades sent during an outage
 //! are read back from REST (see `recovery`). A payload that does not fit its instrument is logged
 //! with its raw frame and dropped; transport failures, heartbeat loss and venue errors reconnect.
@@ -191,20 +193,21 @@ impl Stream {
         .0)
     }
 
+    fn index(&self, id: InstrumentId) -> Option<u64> {
+        self.specs
+            .values()
+            .find(|spec| spec.id == id)
+            .map(|spec| spec.index)
+    }
+
     fn wires(&self, demand: &Demand) -> BTreeSet<Wire> {
-        let index = |id: &InstrumentId| {
-            self.specs
-                .values()
-                .find(|spec| spec.id == *id)
-                .map(|spec| spec.index)
-        };
         demand
             .iter()
-            .filter_map(|(channel, id)| {
+            .filter_map(|&(channel, id)| {
                 Some(match channel {
-                    Channel::Trades => Wire::Trades(index(id)?),
-                    Channel::Quotes => Wire::Bbo(index(id)?),
-                    Channel::Depth | Channel::Depth10 => Wire::Depth(index(id)?),
+                    Channel::Trades => Wire::Trades(self.index(id)?),
+                    Channel::Quotes => Wire::Bbo(self.index(id)?),
+                    Channel::Depth | Channel::Depth10 => Wire::Depth(self.index(id)?),
                     Channel::Mark | Channel::Index | Channel::Funding => Wire::AllCtxs,
                 })
             })
@@ -311,6 +314,33 @@ impl Stream {
         Ok(())
     }
 
+    fn share_books(
+        &self,
+        before: &Demand,
+        demand: &Demand,
+        subscribed: &BTreeSet<Wire>,
+        session: &mut Session,
+    ) {
+        for &(channel, id) in demand.difference(before) {
+            let Some(index) = self.index(id) else {
+                continue;
+            };
+            let Some(book) = session.books.get_mut(&index) else {
+                continue;
+            };
+            if !subscribed.contains(&Wire::Depth(index)) {
+                continue;
+            }
+            match channel {
+                Channel::Depth10 => book.ladder.forget_top(),
+                Channel::Depth if book.last_seq.take().is_some() => {
+                    session.resync.insert(index);
+                }
+                _ => {}
+            }
+        }
+    }
+
     async fn serve(
         &self,
         mut ws: Socket,
@@ -327,11 +357,13 @@ impl Stream {
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let deadline = sleep(pong_timeout);
         tokio::pin!(deadline);
+        let mut before = Demand::new();
         loop {
             let demand = rx.borrow_and_update().clone();
             let wanted = self.wires(&demand);
             self.apply_demand(&mut ws, &subscribed, &wanted, &mut session, trades)
                 .await?;
+            self.share_books(&before, &demand, &subscribed, &mut session);
             subscribed = wanted;
             loop {
                 for index in std::mem::take(&mut session.resync) {
@@ -394,6 +426,7 @@ impl Stream {
                     }
                 }
             }
+            before = demand;
         }
     }
 
@@ -784,6 +817,38 @@ mod tests {
                 .is_err()
         );
         assert_eq!(session.resync, BTreeSet::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_consumer_joining_a_live_book_gets_a_fresh_start() -> anyhow::Result<()> {
+        let spec = btc()?;
+        let (sender, _events) = mpsc::unbounded_channel();
+        let (stream, _) = stream(String::new(), sender)?;
+        let subscribed = BTreeSet::from([Wire::Depth(1)]);
+        let top = Demand::from([(Channel::Depth10, spec.id)]);
+        let both = Demand::from([(Channel::Depth10, spec.id), (Channel::Depth, spec.id)]);
+        let mut session = Session::new();
+        session.books.insert(1, BookState::new());
+        let snapshot = r#"{"coin":"BTC-USDC","id":1,"type":"snapshot","seq":5,"prevSeq":null,"levels":[[{"px":"60000.0","sz":"1","n":1}],[{"px":"60001.0","sz":"1","n":1}]],"time":1}"#;
+        let first = stream.depth(snapshot, &top, &mut session, 0.into())?;
+        assert!(matches!(first.as_slice(), [Data::BookDepth(_)]));
+        stream.share_books(&top, &both, &subscribed, &mut session);
+        assert_eq!(session.resync, BTreeSet::from([1]));
+        assert_eq!(session.books.get(&1).context("book")?.last_seq, None);
+
+        let deltas = Demand::from([(Channel::Depth, spec.id)]);
+        let mut session = Session::new();
+        session.books.insert(1, BookState::new());
+        stream.depth(snapshot, &top, &mut session, 0.into())?;
+        stream.share_books(&deltas, &both, &subscribed, &mut session);
+        assert!(session.resync.is_empty());
+        let quiet = r#"{"coin":"BTC-USDC","id":1,"type":"delta","seq":6,"prevSeq":5,"levels":[[{"px":"59000.0","sz":"1","n":1}],[]],"time":2}"#;
+        let next = stream.depth(quiet, &both, &mut session, 0.into())?;
+        assert!(matches!(
+            next.as_slice(),
+            [Data::BookDeltas(_), Data::BookDepth(_)]
+        ));
         Ok(())
     }
 
