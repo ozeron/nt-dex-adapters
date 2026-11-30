@@ -12,8 +12,9 @@
 //! index and funding share one `allAssetCtxs` subscription (every market, about every three
 //! seconds). Trades are de-duplicated by venue `tid` (last 65,536) across reconnects, and trades
 //! sent during an outage are read back from REST (see `recovery`). A payload that does not fit
-//! its instrument is logged with its raw frame and dropped; transport failures, heartbeat loss
-//! and venue errors reconnect.
+//! its instrument is dropped with a warning naming the channel, market and error; its raw frame
+//! is logged only with `debug_frames`. Transport failures, heartbeat loss and venue errors
+//! reconnect.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -485,7 +486,10 @@ impl Stream {
             _ => Ok(Vec::new()),
         };
         result.or_else(|error| {
-            log::warn!("TxFlow {channel} message quarantined: {error:#}; raw={text}");
+            log::warn!("{}", quarantined(channel, data.get(), &error));
+            if self.config.debug_frames {
+                log::debug!("TxFlow quarantined raw: {text}");
+            }
             Ok(Vec::new())
         })
     }
@@ -603,9 +607,13 @@ impl Stream {
                 Ok(tick) => tick,
                 Err(error) => {
                     log::warn!(
-                        "TxFlow trade {} quarantined: {error:#}; row={row:?}",
-                        row.tid
+                        "TxFlow trade {} for {} quarantined: {error:#}",
+                        row.tid,
+                        spec.id
                     );
+                    if self.config.debug_frames {
+                        log::debug!("TxFlow quarantined trade: {row:?}");
+                    }
                     continue;
                 }
             };
@@ -755,10 +763,33 @@ impl Stream {
     }
 }
 
+fn quarantined(channel: &str, data: &str, error: &anyhow::Error) -> String {
+    #[derive(Deserialize)]
+    struct Coin<'a> {
+        coin: Option<&'a str>,
+    }
+    let coin = serde_json::from_str::<Coin>(data)
+        .ok()
+        .and_then(|row| row.coin)
+        .unwrap_or("unknown market");
+    format!("TxFlow {channel} message for {coin} quarantined: {error:#}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nautilus_model::enums::BookAction;
+
+    #[test]
+    fn a_quarantine_warning_names_the_market_without_the_payload() {
+        let data = r#"{"coin":"BTC-USDC","levels":[[{"px":"secret-level","sz":"1","n":1}],[]]}"#;
+        let note = quarantined("l2BookDepth", data, &anyhow::anyhow!("bad level"));
+        assert_eq!(
+            note,
+            "TxFlow l2BookDepth message for BTC-USDC quarantined: bad level"
+        );
+        assert!(!note.contains("secret-level"));
+    }
     use tokio::{net::TcpListener, sync::mpsc};
     use tokio_tungstenite::accept_async;
 

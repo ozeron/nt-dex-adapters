@@ -1,6 +1,8 @@
 //! Nautilus lifecycle, requests and live subscription demand. Stream demand goes to the
 //! WebSocket task; instrument status and bars go to the REST poller. `l2BookDepth` is fixed at
-//! 200 levels per side by the venue, so a requested delta depth is accepted and not enforced.
+//! 200 levels per side by the venue, so book deltas accept no depth or 200 only.
+//! `request_instrument` serves one instrument per request, because a Nautilus
+//! `InstrumentResponse` carries one; use `request_instruments` for several.
 //! `request_trades` returns at most the latest 300 REST trades, whose IDs differ from the node
 //! stream's, stamped with `ts_init` at the fill time. `request_bars` reads LAST EXTERNAL candles
 //! and matches the bounds against each bar's close; without a start it reads `limit` bars
@@ -48,6 +50,7 @@ use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    book::WINDOW,
     common::{Stamps, venue},
     config::TxflowDataClientConfig,
     http::TxflowHttpClient,
@@ -428,6 +431,10 @@ impl DataClient for TxflowDataClient {
             cmd.book_type == BookType::L2_MBP,
             "TxFlow depth requires L2 MBP"
         );
+        anyhow::ensure!(
+            cmd.depth.is_none_or(|depth| depth.get() == WINDOW),
+            "TxFlow book deltas cover the venue's {WINDOW}-level window; request no depth or {WINDOW}"
+        );
         self.add_demand(&cmd.instrument_ids, Channel::Depth)
     }
 
@@ -674,6 +681,42 @@ impl DataClient for TxflowDataClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nautilus_common::live::runner::replace_data_event_sender;
+
+    #[test]
+    fn a_delta_depth_other_than_the_venue_window_is_refused() -> anyhow::Result<()> {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(EventSender::from(tx));
+        let mut client =
+            TxflowDataClient::new(ClientId::from("TXFLOW"), &TxflowDataClientConfig::default())?;
+        let subscribe = |depth| -> anyhow::Result<SubscribeBookDeltas> {
+            Ok(SubscribeBookDeltas::new(
+                vec![crate::instrument_id("BTC-USDC")?],
+                BookType::L2_MBP,
+                Some(ClientId::from("TXFLOW")),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                NonZeroUsize::new(depth),
+                true,
+                None,
+                None,
+            ))
+        };
+        let refused = client
+            .subscribe_book_deltas(subscribe(5)?)
+            .err()
+            .context("depth 5 was accepted")?;
+        assert!(refused.to_string().contains("200"));
+        for depth in [0, WINDOW] {
+            let error = client
+                .subscribe_book_deltas(subscribe(depth)?)
+                .err()
+                .context("a disconnected client accepted a subscription")?;
+            assert!(error.to_string().contains("disconnected"), "{error}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_limit_keeps_the_head_from_a_start_and_the_tail_otherwise() -> anyhow::Result<()> {
