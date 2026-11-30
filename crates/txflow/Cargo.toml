@@ -22,5 +22,8 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 url = "2"
 
+[dev-dependencies]
+nautilus-live = { workspace = true, features = ["node"] }
+
 [lints]
 workspace = true
