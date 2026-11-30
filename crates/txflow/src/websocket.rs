@@ -1,21 +1,24 @@
-//! Public `TxFlow` node stream on `/ws`. The node never acknowledges a subscription, so health comes from
-//! JSON ping/PONG and from each book's own frames. `l2BookDepth` sequences increase per
+//! Public `TxFlow` node stream on `/ws`. The node never acknowledges a subscription, so health
+//! comes from JSON ping/PONG and from each book's own frames. `l2BookDepth` sequences increase per
 //! instrument within one connection only; a delta whose `prevSeq` is not the last published `seq`
 //! marks the book unsynced, drops further deltas, and resubscribes, which makes the node send a
 //! fresh snapshot at once. A book silent for `stale_book_secs` is resubscribed the same way.
 //! Each book goes through a `Ladder` that keeps the venue's 200-level window, and the same
-//! subscription feeds book deltas and top-ten depth. A deltas consumer joining a live book
-//! resubscribes it for a fresh snapshot; a depth consumer gets the next top ten. Mark, index
-//! and funding share one `allAssetCtxs` subscription (every market, about every three
-//! seconds). Trades are
-//! de-duplicated by venue `tid` (last 65,536) across reconnects, and trades sent during an outage
-//! are read back from REST (see `recovery`). A payload that does not fit its instrument is logged
-//! with its raw frame and dropped; transport failures, heartbeat loss and venue errors reconnect.
+//! subscription feeds book deltas and top-ten depth. Demand arrives as one map from each
+//! subscription to the generation it was added in, so a join is never read apart from the demand
+//! it belongs to. A deltas consumer joining a live book resubscribes it and gets no delta before
+//! the next snapshot; a depth consumer gets the next top ten. A trade subscription with a new
+//! generation starts afresh and drops any fills or REST reads held for the previous one. Mark,
+//! index and funding share one `allAssetCtxs` subscription (every market, about every three
+//! seconds). Trades are de-duplicated by venue `tid` (last 65,536) across reconnects, and trades
+//! sent during an outage are read back from REST (see `recovery`). A payload that does not fit
+//! its instrument is logged with its raw frame and dropped; transport failures, heartbeat loss
+//! and venue errors reconnect.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -61,7 +64,7 @@ pub(crate) enum Channel {
     Funding,
 }
 
-pub(crate) type Demand = BTreeSet<(Channel, InstrumentId)>;
+pub(crate) type Demand = BTreeMap<(Channel, InstrumentId), u64>;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -108,6 +111,7 @@ impl BookState {
 #[derive(Debug, Default)]
 struct TradeState {
     recent: RecentTrades,
+    owners: HashMap<u64, u64>,
     marks: HashMap<u64, Mark>,
     recovering: HashMap<u64, Recovery>,
 }
@@ -119,7 +123,7 @@ struct Recovery {
     attempts: u8,
 }
 
-type Fetched = (u64, anyhow::Result<(Vec<u8>, UnixNanos)>);
+type Fetched = (u64, u64, anyhow::Result<(Vec<u8>, UnixNanos)>);
 
 #[derive(Debug, Default)]
 pub(crate) struct RecentTrades {
@@ -160,10 +164,7 @@ pub(crate) struct Stream {
     pub cancel: CancellationToken,
     pub connected: Arc<AtomicBool>,
     pub recovery_delay: Duration,
-    pub joined: Joined,
 }
-
-pub(crate) type Joined = Arc<Mutex<Vec<(Channel, InstrumentId)>>>;
 
 struct Session {
     books: HashMap<u64, BookState>,
@@ -205,7 +206,7 @@ impl Stream {
 
     fn wires(&self, demand: &Demand) -> BTreeSet<Wire> {
         demand
-            .iter()
+            .keys()
             .filter_map(|&(channel, id)| {
                 Some(match channel {
                     Channel::Trades => Wire::Trades(self.index(id)?),
@@ -267,30 +268,44 @@ impl Stream {
         Ok(())
     }
 
+    fn own_trades(&self, demand: &Demand, trades: &mut TradeState) -> HashSet<u64> {
+        let owners: HashMap<u64, u64> = demand
+            .iter()
+            .filter(|((channel, _), _)| *channel == Channel::Trades)
+            .filter_map(|(&(_, id), &generation)| Some((self.index(id)?, generation)))
+            .collect();
+        let fresh: HashSet<u64> = owners
+            .iter()
+            .filter(|&(index, generation)| trades.owners.get(index) != Some(generation))
+            .map(|(&index, _)| index)
+            .collect();
+        trades
+            .marks
+            .retain(|index, _| owners.contains_key(index) && !fresh.contains(index));
+        trades
+            .recovering
+            .retain(|index, _| owners.contains_key(index) && !fresh.contains(index));
+        let now = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
+        for &index in &fresh {
+            trades.marks.insert(index, Mark::since(now));
+        }
+        trades.owners = owners;
+        fresh
+    }
+
     async fn apply_demand(
         &self,
         ws: &mut Socket,
         subscribed: &BTreeSet<Wire>,
         wanted: &BTreeSet<Wire>,
         session: &mut Session,
+        fresh: &HashSet<u64>,
         trades: &mut TradeState,
     ) -> anyhow::Result<()> {
-        trades
-            .marks
-            .retain(|index, _| wanted.contains(&Wire::Trades(*index)));
-        trades
-            .recovering
-            .retain(|index, _| wanted.contains(&Wire::Trades(*index)));
         for &wire in subscribed.difference(wanted) {
             self.send(ws, wire.frame("unsubscribe")).await?;
-            match wire {
-                Wire::Depth(index) => {
-                    session.books.remove(&index);
-                }
-                Wire::Trades(index) => {
-                    trades.recovering.remove(&index);
-                }
-                Wire::Bbo(_) | Wire::AllCtxs => {}
+            if let Wire::Depth(index) = wire {
+                session.books.remove(&index);
             }
         }
         for &wire in wanted.difference(subscribed) {
@@ -299,17 +314,11 @@ impl Stream {
                 Wire::Depth(index) => {
                     session.books.insert(index, BookState::new());
                 }
-                Wire::Trades(index) => match trades.marks.entry(index) {
-                    Entry::Occupied(_) => {
-                        let recovery = trades.recovering.entry(index).or_default();
-                        recovery.due = Instant::now().checked_add(self.recovery_delay);
-                    }
-                    Entry::Vacant(entry) => {
-                        let now = get_atomic_clock_realtime().get_time_ns().as_u64();
-                        entry.insert(Mark::since(now / 1_000_000));
-                    }
-                },
-                Wire::Bbo(_) | Wire::AllCtxs => {}
+                Wire::Trades(index) if !fresh.contains(&index) => {
+                    let recovery = trades.recovering.entry(index).or_default();
+                    recovery.due = Instant::now().checked_add(self.recovery_delay);
+                }
+                Wire::Trades(_) | Wire::Bbo(_) | Wire::AllCtxs => {}
             }
         }
         Ok(())
@@ -317,13 +326,13 @@ impl Stream {
 
     fn share_books(
         &self,
-        joined: &[(Channel, InstrumentId)],
+        before: &Demand,
         demand: &Demand,
         subscribed: &BTreeSet<Wire>,
         session: &mut Session,
     ) {
-        for &(channel, id) in joined {
-            if !demand.contains(&(channel, id)) {
+        for (&(channel, id), generation) in demand {
+            if before.get(&(channel, id)) == Some(generation) {
                 continue;
             }
             let Some(index) = self.index(id) else {
@@ -361,14 +370,14 @@ impl Stream {
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let deadline = sleep(pong_timeout);
         tokio::pin!(deadline);
+        let mut before = Demand::new();
         loop {
             let demand = rx.borrow_and_update().clone();
-            let joined =
-                std::mem::take(&mut *self.joined.lock().unwrap_or_else(PoisonError::into_inner));
             let wanted = self.wires(&demand);
-            self.apply_demand(&mut ws, &subscribed, &wanted, &mut session, trades)
+            let fresh = self.own_trades(&demand, trades);
+            self.apply_demand(&mut ws, &subscribed, &wanted, &mut session, &fresh, trades)
                 .await?;
-            self.share_books(&joined, &demand, &subscribed, &mut session);
+            self.share_books(&before, &demand, &subscribed, &mut session);
             subscribed = wanted;
             loop {
                 for index in std::mem::take(&mut session.resync) {
@@ -386,18 +395,20 @@ impl Stream {
                         break;
                     }
                     Some(joined) = recoveries.join_next(), if !recoveries.is_empty() => {
-                        let (index, fetched) = joined.context("TxFlow trade recovery task failed")?;
-                        for data in self.recovered(index, fetched, trades) {
+                        let (index, generation, fetched) = joined.context("TxFlow trade recovery task failed")?;
+                        for data in self.recovered(index, generation, fetched, trades) {
                             if self.sender.send(DataEvent::Data(data)).is_err() { return Ok(()); }
                         }
                     }
                     _ = health.tick() => {
                         if self.sender.is_closed() { return Ok(()); }
                         for (&index, recovery) in &mut trades.recovering {
-                            if recovery.due.is_some_and(|due| due <= Instant::now()) {
+                            if let Some(&generation) = trades.owners.get(&index)
+                                && recovery.due.is_some_and(|due| due <= Instant::now())
+                            {
                                 recovery.due = None;
                                 let http = self.http.clone();
-                                recoveries.spawn(async move { (index, http.recent_trades_raw(index).await) });
+                                recoveries.spawn(async move { (index, generation, http.recent_trades_raw(index).await) });
                             }
                         }
                         for (&index, book) in &mut session.books {
@@ -431,6 +442,7 @@ impl Stream {
                     }
                 }
             }
+            before = demand;
         }
     }
 
@@ -488,8 +500,8 @@ impl Stream {
         let Some(book) = session.books.get_mut(&depth.id) else {
             return Ok(Vec::new());
         };
-        let deltas = demand.contains(&(Channel::Depth, spec.id));
-        let top = demand.contains(&(Channel::Depth10, spec.id));
+        let deltas = demand.contains_key(&(Channel::Depth, spec.id));
+        let top = demand.contains_key(&(Channel::Depth10, spec.id));
         if !deltas && !top {
             return Ok(Vec::new());
         }
@@ -541,7 +553,7 @@ impl Stream {
     fn bbo(&self, data: &str, demand: &Demand, received: UnixNanos) -> anyhow::Result<Vec<Data>> {
         let bbo: WireBbo = serde_json::from_str(data)?;
         let spec = self.spec(bbo.coin.parse().context("non-numeric TxFlow bbo coin")?)?;
-        if !demand.contains(&(Channel::Quotes, spec.id)) {
+        if !demand.contains_key(&(Channel::Quotes, spec.id)) {
             return Ok(Vec::new());
         }
         Ok(bbo
@@ -579,7 +591,7 @@ impl Stream {
                 log::warn!("Unknown TxFlow market on trade {}", row.tid);
                 continue;
             };
-            if !demand.contains(&(Channel::Trades, spec.id)) {
+            if !demand.contains_key(&(Channel::Trades, spec.id)) {
                 continue;
             }
             let tick = match row
@@ -619,9 +631,13 @@ impl Stream {
     fn recovered(
         &self,
         index: u64,
+        generation: u64,
         fetched: anyhow::Result<(Vec<u8>, UnixNanos)>,
         trades: &mut TradeState,
     ) -> Vec<Data> {
+        if trades.owners.get(&index) != Some(&generation) {
+            return Vec::new();
+        }
         let TradeState {
             marks, recovering, ..
         } = trades;
@@ -713,10 +729,10 @@ impl Stream {
                 Ok(None) => {}
                 Err(error) => log::warn!("TxFlow context for {id} quarantined: {error:#}"),
             };
-            if demand.contains(&(Channel::Mark, id)) {
+            if demand.contains_key(&(Channel::Mark, id)) {
                 push(entry.ctx.mark(id, received).map(|v| v.map(Data::MarkPrice)));
             }
-            if demand.contains(&(Channel::Index, id)) {
+            if demand.contains_key(&(Channel::Index, id)) {
                 push(
                     entry
                         .ctx
@@ -724,7 +740,7 @@ impl Stream {
                         .map(|v| v.map(Data::IndexPrice)),
                 );
             }
-            if demand.contains(&(Channel::Funding, id)) {
+            if demand.contains_key(&(Channel::Funding, id)) {
                 push(
                     entry
                         .ctx
@@ -743,6 +759,10 @@ mod tests {
     use nautilus_model::enums::BookAction;
     use tokio::{net::TcpListener, sync::mpsc};
     use tokio_tungstenite::accept_async;
+
+    fn want(pairs: impl IntoIterator<Item = (Channel, InstrumentId)>) -> Demand {
+        pairs.into_iter().map(|pair| (pair, 1)).collect()
+    }
 
     fn btc() -> anyhow::Result<TickSpec> {
         Ok(TickSpec {
@@ -781,7 +801,6 @@ mod tests {
                 cancel: cancel.clone(),
                 connected: Arc::default(),
                 recovery_delay: Duration::ZERO,
-                joined: Joined::default(),
             },
             cancel,
         ))
@@ -806,7 +825,7 @@ mod tests {
         let (sender, _events) = mpsc::unbounded_channel();
         let (stream, _) = stream(String::new(), sender)?;
         let id = btc()?.id;
-        let demand = Demand::from([
+        let demand = want([
             (Channel::Mark, id),
             (Channel::Index, id),
             (Channel::Funding, id),
@@ -825,7 +844,7 @@ mod tests {
         let spec = btc()?;
         let (sender, _events) = mpsc::unbounded_channel();
         let (stream, _) = stream(String::new(), sender)?;
-        let demand = Demand::from([(Channel::Depth, spec.id)]);
+        let demand = want([(Channel::Depth, spec.id)]);
         let start = Instant::now();
         let mut session = Session::new();
         session.books.insert(
@@ -857,38 +876,80 @@ mod tests {
         let (sender, _events) = mpsc::unbounded_channel();
         let (stream, _) = stream(String::new(), sender)?;
         let subscribed = BTreeSet::from([Wire::Depth(1)]);
-        let top = Demand::from([(Channel::Depth10, spec.id)]);
-        let both = Demand::from([(Channel::Depth10, spec.id), (Channel::Depth, spec.id)]);
-        let mut session = Session::new();
-        session.books.insert(1, BookState::new());
+        let top = Demand::from([((Channel::Depth10, spec.id), 1)]);
+        let both = Demand::from([
+            ((Channel::Depth10, spec.id), 1),
+            ((Channel::Depth, spec.id), 2),
+        ]);
+        let rejoined = Demand::from([
+            ((Channel::Depth10, spec.id), 1),
+            ((Channel::Depth, spec.id), 3),
+        ]);
         let snapshot = r#"{"coin":"BTC-USDC","id":1,"type":"snapshot","seq":5,"prevSeq":null,"levels":[[{"px":"60000.0","sz":"1","n":1}],[{"px":"60001.0","sz":"1","n":1}]],"time":1}"#;
-        let first = stream.depth(snapshot, &top, &mut session, 0.into())?;
-        assert!(matches!(first.as_slice(), [Data::BookDepth(_)]));
-        stream.share_books(
-            &[(Channel::Depth, spec.id)],
-            &both,
-            &subscribed,
-            &mut session,
-        );
-        assert_eq!(session.resync, BTreeSet::from([1]));
-        assert_eq!(session.books.get(&1).context("book")?.last_seq, None);
+        let next = r#"{"coin":"BTC-USDC","id":1,"type":"delta","seq":6,"prevSeq":5,"levels":[[{"px":"59000.0","sz":"1","n":1}],[]],"time":2}"#;
+        for (before, after) in [(&top, &both), (&both, &rejoined)] {
+            let mut session = Session::new();
+            session.books.insert(1, BookState::new());
+            let first = stream.depth(snapshot, before, &mut session, 0.into())?;
+            assert_ne!(first, Vec::<Data>::new());
+            stream.share_books(before, after, &subscribed, &mut session);
+            assert_eq!(session.resync, BTreeSet::from([1]));
+            assert_eq!(
+                stream.depth(next, after, &mut session, 0.into())?,
+                Vec::<Data>::new()
+            );
+            let fresh = stream.depth(snapshot, after, &mut session, 0.into())?;
+            let Some(Data::BookDeltas(batch)) = fresh.first() else {
+                anyhow::bail!("expected a snapshot for the new deltas consumer, got {fresh:?}");
+            };
+            assert_eq!(
+                batch.deltas.first().map(|delta| delta.action),
+                Some(BookAction::Clear)
+            );
+        }
 
+        let deltas = Demand::from([((Channel::Depth, spec.id), 2)]);
         let mut session = Session::new();
         session.books.insert(1, BookState::new());
         stream.depth(snapshot, &top, &mut session, 0.into())?;
-        stream.share_books(
-            &[(Channel::Depth10, spec.id)],
-            &both,
-            &subscribed,
-            &mut session,
-        );
+        stream.share_books(&deltas, &both, &subscribed, &mut session);
         assert!(session.resync.is_empty());
-        let quiet = r#"{"coin":"BTC-USDC","id":1,"type":"delta","seq":6,"prevSeq":5,"levels":[[{"px":"59000.0","sz":"1","n":1}],[]],"time":2}"#;
-        let next = stream.depth(quiet, &both, &mut session, 0.into())?;
+        let next = stream.depth(next, &both, &mut session, 0.into())?;
         assert!(matches!(
             next.as_slice(),
             [Data::BookDeltas(_), Data::BookDepth(_)]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_trade_subscriber_does_not_inherit_the_previous_outage() -> anyhow::Result<()> {
+        let spec = btc()?;
+        let (sender, _events) = mpsc::unbounded_channel();
+        let (stream, _) = stream(String::new(), sender)?;
+        let row = json!({"coin":"BTC-USDC","instrumentId":1,"side":"B","px":"60000.0",
+            "sz":"0.0010","time":100,"hash":"0x1","tid":7,"users":["0xa","0xb"]})
+        .to_string();
+        let wire: WireTrade = serde_json::from_str(&row)?;
+        let mut trades = TradeState::default();
+        let first = Demand::from([((Channel::Trades, spec.id), 1)]);
+        assert_eq!(stream.own_trades(&first, &mut trades), HashSet::from([1]));
+        assert!(stream.own_trades(&first, &mut trades).is_empty());
+        trades.recovering.entry(1).or_default().held.push(Held {
+            key: TradeKey::of(&wire)?,
+            tick: wire.tick(spec, 0.into())?,
+        });
+        let again = Demand::from([((Channel::Trades, spec.id), 2)]);
+        assert_eq!(stream.own_trades(&again, &mut trades), HashSet::from([1]));
+        assert!(trades.recovering.is_empty());
+        let body = json!({"success":true,"code":0,"data":[serde_json::from_str::<serde_json::Value>(&row)?]});
+        let stale = stream.recovered(
+            1,
+            1,
+            Ok((serde_json::to_vec(&body)?, 5.into())),
+            &mut trades,
+        );
+        assert_eq!(stale, Vec::<Data>::new());
         Ok(())
     }
 
@@ -942,7 +1003,7 @@ mod tests {
         let (tx, mut events) = mpsc::unbounded_channel();
         let (stream, cancel) = stream(url, tx)?;
         let id = btc()?.id;
-        let (_demand, rx) = watch::channel(Demand::from([(Channel::Depth, id)]));
+        let (_demand, rx) = watch::channel(want([(Channel::Depth, id)]));
         let task = tokio::spawn(stream.connect_and_run(rx).await?);
         let mut seen = Vec::new();
         while seen.len() < 3 {
@@ -1013,8 +1074,7 @@ mod tests {
         let (tx, _events) = mpsc::unbounded_channel();
         let (stream, cancel) = stream(url, tx)?;
         let id = btc()?.id;
-        let (_demand, rx) =
-            watch::channel(Demand::from([(Channel::Mark, id), (Channel::Funding, id)]));
+        let (_demand, rx) = watch::channel(want([(Channel::Mark, id), (Channel::Funding, id)]));
         let task = tokio::spawn(stream.connect_and_run(rx).await?);
         timeout(Duration::from_secs(8), server).await???;
         cancel.cancel();
@@ -1088,7 +1148,7 @@ mod tests {
         stream.http = TxflowHttpClient::new(&url_http, 2)?;
         stream.recovery_delay = Duration::from_millis(200);
         let id = btc()?.id;
-        let (_demand, rx) = watch::channel(Demand::from([(Channel::Trades, id)]));
+        let (_demand, rx) = watch::channel(want([(Channel::Trades, id)]));
         let task = tokio::spawn(stream.connect_and_run(rx).await?);
         let mut ids = Vec::new();
         let mut inits = Vec::new();
@@ -1142,7 +1202,7 @@ mod tests {
         let (tx, mut events) = mpsc::unbounded_channel();
         let (stream, cancel) = stream(url, tx)?;
         let id = btc()?.id;
-        let (_demand, rx) = watch::channel(Demand::from([(Channel::Trades, id)]));
+        let (_demand, rx) = watch::channel(want([(Channel::Trades, id)]));
         let task = tokio::spawn(stream.connect_and_run(rx).await?);
         for expected in ["1", "3", "4"] {
             let Some(DataEvent::Data(Data::Trade(tick))) =

@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     num::NonZeroUsize,
     sync::{
-        Arc, PoisonError,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -54,7 +54,7 @@ use crate::{
     parse::{TickSpec, candle_interval, interval_open},
     poll::{BarSub, Poller, Polls, now_ms},
     recovery::RECOVERY_DELAY,
-    websocket::{Channel, Demand, Joined, Stream},
+    websocket::{Channel, Demand, Stream},
 };
 
 const DEFAULT_BARS: usize = 1_000;
@@ -85,7 +85,6 @@ pub struct TxflowDataClient {
     demand: watch::Sender<Demand>,
     polls: watch::Sender<Polls>,
     generation: u64,
-    joined: Joined,
     session: Option<Session>,
 }
 
@@ -102,7 +101,6 @@ impl TxflowDataClient {
             demand: watch::Sender::new(Demand::new()),
             polls: watch::Sender::new(Polls::default()),
             generation: 0,
-            joined: Joined::default(),
             session: None,
         })
     }
@@ -114,7 +112,7 @@ impl TxflowDataClient {
             .context("TxFlow data client is disconnected")
     }
 
-    fn add_demand(&self, ids: &[InstrumentId], kind: Channel) -> anyhow::Result<()> {
+    fn add_demand(&mut self, ids: &[InstrumentId], kind: Channel) -> anyhow::Result<()> {
         anyhow::ensure!(!ids.is_empty(), "TxFlow subscription has no instruments");
         self.session()?;
         for id in ids {
@@ -123,13 +121,12 @@ impl TxflowDataClient {
                 "unknown or delisted TxFlow instrument {id}"
             );
         }
-        let mut joined = self.joined.lock().unwrap_or_else(PoisonError::into_inner);
+        self.generation = self.generation.saturating_add(1);
+        let generation = self.generation;
         self.demand.send_if_modified(|current| {
             let before = current.len();
             for &id in ids {
-                if current.insert((kind, id)) {
-                    joined.push((kind, id));
-                }
+                current.entry((kind, id)).or_insert(generation);
             }
             before != current.len()
         });
@@ -313,7 +310,6 @@ impl DataClient for TxflowDataClient {
             config: self.config.clone(),
             http: self.http.clone(),
             recovery_delay: RECOVERY_DELAY,
-            joined: Arc::clone(&self.joined),
             specs: specs.iter().map(|spec| (spec.index, *spec)).collect(),
             sender: self.sender.clone(),
             cancel: cancel.clone(),
@@ -330,8 +326,8 @@ impl DataClient for TxflowDataClient {
         for id in self
             .demand
             .borrow()
-            .iter()
-            .map(|(_, id)| *id)
+            .keys()
+            .map(|&(_, id)| id)
             .chain(watched)
         {
             anyhow::ensure!(
