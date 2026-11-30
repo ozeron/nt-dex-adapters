@@ -79,6 +79,8 @@ async def run(args, archive):
                         else:
                             last[key] = seq
             except (OSError, ValueError, asyncio.TimeoutError, WebSocketException) as error:
+                if isinstance(error, asyncio.TimeoutError) and time.monotonic() >= deadline:
+                    break
                 write(epoch, "meta", "interruption", repr(error))
                 await asyncio.sleep(2)
     except asyncio.CancelledError:
