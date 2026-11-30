@@ -149,10 +149,10 @@ This adapter is stricter than all three on sequence gaps, duplicates and trade-s
 - `replay-grvt` rebuilt every book incrementally with no crossed state, delivered every trade, quote and book batch through a backtest, and matched every mark, index and funding row.
 - `reconcile-grvt` covered the 19 whole minutes inside the window. All 35 recorded trades matched `trade_history` trade IDs exactly, with no missing or extra trades, and matched kline trade counts minute by minute.
 
-A separate raw capture (`scripts/capture_grvt.py`, 46 minutes, same three markets) saw 121,489 consecutive deltas with no gaps, duplicates or reconnects. Reconnect, gap, duplicate, trade-recovery, missing-ack and missing-Pong handling are covered by mock-socket tests and a two-connection mainnet fixture. GRVT trades are sparse: about 2 per minute across all three markets.
+A supervised 3-hour raw capture (2026-11-29 22:44 to 2026-11-30 01:44 UTC, same three markets) recorded 808,145 consecutive deltas on one connection, with no gaps, duplicates or reconnects. Replaying its 250,940 `book.d` frames gave 0 crossed books. All 902 live trades in the 179 whole minutes matched `trade_history` IDs exactly (BTC 236, ETH 400, SOL 266) and matched kline trade counts in every minute. Reconnect, gap, duplicate, trade-recovery, missing-ack and missing-Pong handling are covered by mock-socket tests and a two-connection mainnet fixture. GRVT trades are sparse: about 2 per minute across all three markets.
 
 **Open.**
-- Full-day qualification has not been run.
+- Full-day qualification has not been run; the longest qualified window is 3 hours.
 - No reconnect has occurred on live mainnet yet, so recovery is proven only against the mock socket and the captured reconnect.
 - Live `subscribe_bars` is not implemented; `request_bars` returns closed klines.
 - Markets listed after connect need a reconnect.
