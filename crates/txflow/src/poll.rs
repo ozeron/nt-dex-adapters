@@ -3,10 +3,11 @@
 //! polls publish changes only. A market missing from `perpMeta` is not available for trading.
 //! Live bars come from `candleSnapshot`: a subscription starts with the interval forming when it
 //! was accepted, and each interval is read two seconds after it closes. A failed read, or one that
-//! does not yet hold the closed interval, is retried after five seconds. A missing candle is
-//! waited for three times before it is skipped with a warning. Each subscription carries a
-//! generation, so one removed and added again starts over, and nothing is published for a
-//! subscription removed while its read was in flight.
+//! does not yet hold the closed interval, is retried after five seconds. A missing candle, whether
+//! a later one arrived or the page was empty, is waited for three times before it is skipped with
+//! a warning. Each subscription carries a generation, so one removed and added again starts over.
+//! The generation and the session's cancellation are checked before each status or bar is
+//! published, so a subscription removed during a long catch-up stops at the next item.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -16,7 +17,7 @@ use std::{
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    data::{BarType, Data, InstrumentStatus},
+    data::{Bar, BarType, Data, InstrumentStatus},
     enums::MarketStatusAction,
     identifiers::InstrumentId,
 };
@@ -118,24 +119,15 @@ impl Poller {
                 match reply {
                     Ok(venue) => {
                         status_due = later(self.status_every);
-                        let received = get_atomic_clock_realtime().get_time_ns();
-                        let current = rx.borrow().status.clone();
-                        for (&id, &generation) in &polls.status {
-                            if current.get(&id) != Some(&generation) {
-                                continue;
-                            }
-                            let action = self
-                                .specs
-                                .get(&id)
-                                .and_then(|spec| venue.get(&spec.index))
-                                .copied()
-                                .unwrap_or(MarketStatusAction::NotAvailableForTrading);
-                            if published.insert(id, (generation, action))
-                                != Some((generation, action))
-                            {
-                                self.emit(Data::InstrumentStatus(status(id, action, received)));
-                            }
-                        }
+                        self.publish_statuses(
+                            &polls.status,
+                            &venue,
+                            &mut published,
+                            |id, generation| {
+                                !cancel.is_cancelled()
+                                    && rx.borrow().status.get(&id) == Some(&generation)
+                            },
+                        );
                     }
                     Err(error) => {
                         status_retry = later(RETRY);
@@ -188,9 +180,43 @@ impl Poller {
                 return;
             }
         };
-        if !rx.borrow().current_bar(bar_type, mark.generation) {
-            return;
+        let generation = mark.generation;
+        self.advance(bar_type, mark, length, bars, || {
+            !cancel.is_cancelled() && rx.borrow().current_bar(bar_type, generation)
+        });
+    }
+
+    fn publish_statuses(
+        &self,
+        wanted: &BTreeMap<InstrumentId, u64>,
+        venue: &HashMap<u64, MarketStatusAction>,
+        published: &mut HashMap<InstrumentId, (u64, MarketStatusAction)>,
+        still: impl Fn(InstrumentId, u64) -> bool,
+    ) {
+        let received = get_atomic_clock_realtime().get_time_ns();
+        for (&id, &generation) in wanted {
+            let action = self
+                .specs
+                .get(&id)
+                .and_then(|spec| venue.get(&spec.index))
+                .copied()
+                .unwrap_or(MarketStatusAction::NotAvailableForTrading);
+            if published.get(&id) == Some(&(generation, action)) || !still(id, generation) {
+                continue;
+            }
+            published.insert(id, (generation, action));
+            self.emit(Data::InstrumentStatus(status(id, action, received)));
         }
+    }
+
+    fn advance(
+        &self,
+        bar_type: BarType,
+        mark: &mut BarMark,
+        length: u64,
+        bars: Vec<Bar>,
+        still: impl Fn() -> bool,
+    ) {
         let before = mark.next_open;
         let mut waiting = false;
         for bar in bars {
@@ -209,9 +235,24 @@ impl Poller {
                     mark.next_open
                 );
             }
+            if !still() {
+                return;
+            }
             mark.gap_tries = 0;
             mark.next_open = open.saturating_add(length);
             self.emit(Data::Bar(bar));
+        }
+        if mark.next_open == before && !waiting {
+            if mark.gap_tries < GAP_TRIES {
+                mark.gap_tries = mark.gap_tries.saturating_add(1);
+            } else {
+                log::warn!(
+                    "TxFlow returned no {bar_type} candle opening at {} ms; skipping it",
+                    mark.next_open
+                );
+                mark.gap_tries = 0;
+                mark.next_open = mark.next_open.saturating_add(length);
+            }
         }
         mark.retry_at = (waiting || mark.next_open == before).then(|| later(RETRY));
     }
@@ -422,6 +463,89 @@ mod tests {
                 .is_err()
         );
         server.abort();
+        Ok(())
+    }
+
+    fn offline() -> anyhow::Result<(Poller, mpsc::UnboundedReceiver<DataEvent>, TickSpec)> {
+        let spec = TickSpec {
+            id: crate::instrument_id("BTC-USDC")?,
+            index: 1,
+            tick: "0.1".parse().map_err(anyhow::Error::msg)?,
+            lot: "0.0001".parse().map_err(anyhow::Error::msg)?,
+        };
+        let (tx, events) = mpsc::unbounded_channel();
+        let poller = Poller {
+            http: TxflowHttpClient::new("http://127.0.0.1:9", 1)?,
+            specs: HashMap::from([(spec.id, spec)]),
+            sender: EventSender::from(tx),
+            status_every: Duration::from_secs(60),
+        };
+        Ok((poller, events, spec))
+    }
+
+    fn drain(events: &mut mpsc::UnboundedReceiver<DataEvent>) -> Vec<Data> {
+        let mut out = Vec::new();
+        while let Ok(DataEvent::Data(data)) = events.try_recv() {
+            out.push(data);
+        }
+        out
+    }
+
+    #[test]
+    fn a_subscription_removed_mid_catch_up_stops_at_the_next_bar() -> anyhow::Result<()> {
+        let (poller, mut events, spec) = offline()?;
+        let bar_type: BarType = "BTC-USDC.TXFLOW-1-MINUTE-LAST-EXTERNAL"
+            .parse()
+            .map_err(anyhow::Error::msg)?;
+        let rows: Vec<_> = (0..5).map(|i| minute(0, i, "10.5", "1.0")).collect();
+        let body = serde_json::to_vec(&json!({"success":true,"code":0,"data":rows}))?;
+        let bars = crate::parse::bars(&body, spec, bar_type, UnixNanos::from(u64::MAX), None)?;
+        let mut mark = BarMark::new(BarSub {
+            generation: 1,
+            first_open: 0,
+        });
+        let allowed = std::cell::Cell::new(2_u32);
+        poller.advance(bar_type, &mut mark, 60_000, bars, || {
+            let left = allowed.get();
+            allowed.set(left.saturating_sub(1));
+            left > 0
+        });
+        assert_eq!(drain(&mut events).len(), 2);
+        assert_eq!(mark.next_open, 120_000);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_candle_pages_are_waited_for_then_skipped() -> anyhow::Result<()> {
+        let (poller, mut events, _) = offline()?;
+        let bar_type: BarType = "BTC-USDC.TXFLOW-1-MINUTE-LAST-EXTERNAL"
+            .parse()
+            .map_err(anyhow::Error::msg)?;
+        let mut mark = BarMark::new(BarSub {
+            generation: 1,
+            first_open: 60_000,
+        });
+        let mut opens = Vec::new();
+        for _ in 0..=GAP_TRIES {
+            poller.advance(bar_type, &mut mark, 60_000, Vec::new(), || true);
+            opens.push(mark.next_open);
+        }
+        assert_eq!(opens, [60_000, 60_000, 60_000, 120_000]);
+        assert_eq!(drain(&mut events), Vec::<Data>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn status_for_a_removed_subscription_is_not_published() -> anyhow::Result<()> {
+        let (poller, mut events, spec) = offline()?;
+        let eth = crate::instrument_id("ETH-USDC")?;
+        let wanted = BTreeMap::from([(spec.id, 1), (eth, 2)]);
+        let venue = HashMap::from([(1, MarketStatusAction::Halt)]);
+        let mut published = HashMap::new();
+        poller.publish_statuses(&wanted, &venue, &mut published, |id, _| id == spec.id);
+        let ids: Vec<_> = drain(&mut events).iter().map(Data::instrument_id).collect();
+        assert_eq!(ids, [spec.id]);
+        assert!(!published.contains_key(&eth));
         Ok(())
     }
 }
