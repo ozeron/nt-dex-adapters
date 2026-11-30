@@ -5,7 +5,9 @@ global sequence numbers. A broken prev_sequence_number chain records a `gap` row
 that selector on the same socket (`resubscribe` row); frames of the old subscription that arrive
 before the new reply are skipped. More than three resubscriptions of one selector within a minute,
 a close or an error reconnects. SIGTERM, SIGHUP and SIGINT close the archive cleanly and record the
-signal in the `session_end` row.
+signal in the `session_end` row. `session_end` is JSON with the reason and the number of feed
+frames and interruptions. A run that ends without a single feed frame is incomplete and exits 3;
+a signal exits 128 + its number; an error exits 1.
 """
 
 import argparse
@@ -48,6 +50,7 @@ async def run(args, archive):
 
     write(None, "meta", "session_start", json.dumps(dict(symbols=args.symbol, seconds=args.seconds)))
     reason = "deadline"
+    totals = dict(feed_frames=0, interruptions=0)
     try:
         write(None, "rest", REST_URL + "all_instruments",
               rest("all_instruments", {"kind": ["PERPETUAL"], "is_active": True}))
@@ -69,6 +72,8 @@ async def run(args, archive):
                         frame = json.loads(raw)
                         if "error" in frame or "code" in frame:
                             raise ValueError(raw)
+                        if "stream" in frame and "selector" in frame:
+                            totals["feed_frames"] += 1
                         if "result" in frame:
                             result = frame["result"]
                             for sub, latest in zip(result.get("subs", []), result.get("latest_sequence_number", [])):
@@ -102,6 +107,7 @@ async def run(args, archive):
             except (OSError, ValueError, asyncio.TimeoutError, WebSocketException) as error:
                 if isinstance(error, asyncio.TimeoutError) and time.monotonic() >= deadline:
                     break
+                totals["interruptions"] += 1
                 write(epoch, "meta", "interruption", repr(error))
                 await asyncio.sleep(2)
     except asyncio.CancelledError:
@@ -111,10 +117,14 @@ async def run(args, archive):
         reason = repr(error)
         raise
     finally:
-        write(None, "meta", "session_end", reason)
+        if reason == "deadline" and totals["feed_frames"] == 0:
+            reason = "incomplete: no feed frames"
+        TOTALS.update(totals, reason=reason)
+        write(None, "meta", "session_end", json.dumps(dict(reason=reason, **totals)))
 
 
 STOP = {}
+TOTALS = {}
 
 
 def main():
@@ -144,7 +154,9 @@ def main():
                 flush.cancel()
 
         asyncio.run(supervised())
-    sys.exit(128 + signal.Signals[STOP["signal"]].value if "signal" in STOP else 0)
+    if "signal" in STOP:
+        sys.exit(128 + signal.Signals[STOP["signal"]].value)
+    sys.exit(0 if TOTALS.get("reason") == "deadline" else 3)
 
 
 if __name__ == "__main__":
