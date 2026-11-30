@@ -105,6 +105,7 @@ impl TxflowHttpClient {
         start_ms: u64,
         end_ms: u64,
         live: bool,
+        enough: Option<usize>,
     ) -> anyhow::Result<Vec<Bar>> {
         let (interval, length) = parse::candle_interval(&bar_type)?;
         let first = parse::interval_open(start_ms, length);
@@ -120,6 +121,9 @@ impl TxflowHttpClient {
                 page.into_iter()
                     .filter(|bar| after.is_none_or(|last| bar.ts_event > last)),
             );
+            if enough.is_some_and(|enough| bars.len() >= enough) {
+                break;
+            }
         }
         Ok(bars)
     }

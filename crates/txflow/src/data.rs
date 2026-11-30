@@ -1,15 +1,17 @@
 //! Nautilus lifecycle, requests and live subscription demand. Stream demand goes to the
 //! WebSocket task; instrument status and bars go to the REST poller. `l2BookDepth` is fixed at
-//! 200 levels per side by the venue, so a requested book depth is accepted and not enforced.
+//! 200 levels per side by the venue, so a requested delta depth is accepted and not enforced.
 //! `request_trades` returns at most the latest 300 REST trades, whose IDs differ from the node
-//! stream's. `request_bars` reads LAST EXTERNAL candles; without a start it reads `limit` bars
-//! (default 1,000) back from the end, and the interval still forming is left out.
+//! stream's, stamped with `ts_init` at the fill time. `request_bars` reads LAST EXTERNAL candles
+//! and matches the bounds against each bar's close; without a start it reads `limit` bars
+//! (default 1,000) back from the end, and the interval still forming is left out. With a start,
+//! a limit keeps the earliest rows. `subscribe_book_depth` accepts only a depth of ten.
 
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -34,7 +36,7 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{
-    UUID4, UnixNanos, datetime::datetime_to_unix_nanos, time::get_atomic_clock_realtime,
+    UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
     data::{BarType, DEPTH10_LEN},
@@ -49,10 +51,10 @@ use crate::{
     common::venue,
     config::TxflowDataClientConfig,
     http::TxflowHttpClient,
-    parse::{TickSpec, candle_interval},
-    poll::{Poller, Polls},
+    parse::{TickSpec, candle_interval, interval_open},
+    poll::{BarSub, Poller, Polls, now_ms},
     recovery::RECOVERY_DELAY,
-    websocket::{Channel, Demand, Stream},
+    websocket::{Channel, Demand, Joined, Stream},
 };
 
 const DEFAULT_BARS: usize = 1_000;
@@ -82,6 +84,8 @@ pub struct TxflowDataClient {
     specs: Arc<HashMap<InstrumentId, TickSpec>>,
     demand: watch::Sender<Demand>,
     polls: watch::Sender<Polls>,
+    generation: u64,
+    joined: Joined,
     session: Option<Session>,
 }
 
@@ -97,6 +101,8 @@ impl TxflowDataClient {
             specs: Arc::default(),
             demand: watch::Sender::new(Demand::new()),
             polls: watch::Sender::new(Polls::default()),
+            generation: 0,
+            joined: Joined::default(),
             session: None,
         })
     }
@@ -117,9 +123,14 @@ impl TxflowDataClient {
                 "unknown or delisted TxFlow instrument {id}"
             );
         }
+        let mut joined = self.joined.lock().unwrap_or_else(PoisonError::into_inner);
         self.demand.send_if_modified(|current| {
             let before = current.len();
-            current.extend(ids.iter().map(|&id| (kind, id)));
+            for &id in ids {
+                if current.insert((kind, id)) {
+                    joined.push((kind, id));
+                }
+            }
             before != current.len()
         });
         Ok(())
@@ -132,13 +143,11 @@ impl TxflowDataClient {
             .with_context(|| format!("unknown or delisted TxFlow instrument {id}"))
     }
 
-    fn update_polls(&self, update: impl FnOnce(&mut Polls)) -> anyhow::Result<()> {
+    fn update_polls(&mut self, update: impl FnOnce(&mut Polls, u64)) -> anyhow::Result<()> {
         self.session()?;
-        self.polls.send_if_modified(|polls| {
-            let before = polls.clone();
-            update(polls);
-            *polls != before
-        });
+        self.generation = self.generation.saturating_add(1);
+        let generation = self.generation;
+        self.polls.send_modify(|polls| update(polls, generation));
         Ok(())
     }
 
@@ -225,6 +234,24 @@ fn now() -> UnixNanos {
     get_atomic_clock_realtime().get_time_ns()
 }
 
+fn ordered(start: Option<UnixNanos>, end: Option<UnixNanos>) -> anyhow::Result<()> {
+    if let (Some(start), Some(end)) = (start, end) {
+        anyhow::ensure!(start <= end, "TxFlow request ends before it starts");
+    }
+    Ok(())
+}
+
+fn keep<T>(mut rows: Vec<T>, limit: Option<usize>, from_start: bool) -> Vec<T> {
+    if let Some(limit) = limit {
+        if from_start {
+            rows.truncate(limit);
+        } else {
+            rows.drain(..rows.len().saturating_sub(limit));
+        }
+    }
+    rows
+}
+
 #[async_trait::async_trait(?Send)]
 impl DataClient for TxflowDataClient {
     fn client_id(&self) -> ClientId {
@@ -286,6 +313,7 @@ impl DataClient for TxflowDataClient {
             config: self.config.clone(),
             http: self.http.clone(),
             recovery_delay: RECOVERY_DELAY,
+            joined: Arc::clone(&self.joined),
             specs: specs.iter().map(|spec| (spec.index, *spec)).collect(),
             sender: self.sender.clone(),
             cancel: cancel.clone(),
@@ -294,9 +322,9 @@ impl DataClient for TxflowDataClient {
             let polls = self.polls.borrow();
             polls
                 .status
-                .iter()
+                .keys()
                 .copied()
-                .chain(polls.bars.iter().map(BarType::instrument_id))
+                .chain(polls.bars.keys().map(BarType::instrument_id))
                 .collect()
         };
         for id in self
@@ -318,6 +346,14 @@ impl DataClient for TxflowDataClient {
             status_every: Duration::from_secs(self.config.instrument_status_poll_secs),
         };
         let task = stream.connect_and_run(self.demand.subscribe()).await?;
+        let resumed = now_ms();
+        self.polls.send_modify(|polls| {
+            for (bar_type, sub) in &mut polls.bars {
+                if let Ok((_, length)) = candle_interval(bar_type) {
+                    sub.first_open = interval_open(resumed, length);
+                }
+            }
+        });
         for instrument in instruments {
             self.sender
                 .send(DataEvent::Data(instrument.into()))
@@ -406,8 +442,8 @@ impl DataClient for TxflowDataClient {
             "TxFlow depth requires L2 MBP"
         );
         anyhow::ensure!(
-            cmd.depth.is_none_or(|depth| depth.get() <= DEPTH10_LEN),
-            "TxFlow book depth is published as the top {DEPTH10_LEN} levels"
+            cmd.depth.is_none_or(|depth| depth.get() == DEPTH10_LEN),
+            "TxFlow book depth is published as the top {DEPTH10_LEN} levels only"
         );
         self.add_demand(&cmd.instrument_ids, Channel::Depth10)
     }
@@ -427,7 +463,11 @@ impl DataClient for TxflowDataClient {
         for &id in &cmd.instrument_ids {
             self.spec(id)?;
         }
-        self.update_polls(|polls| polls.status.extend(cmd.instrument_ids.iter().copied()))
+        self.update_polls(|polls, generation| {
+            for &id in &cmd.instrument_ids {
+                polls.status.insert(id, generation);
+            }
+        })
     }
 
     fn unsubscribe_instrument_status(
@@ -449,11 +489,24 @@ impl DataClient for TxflowDataClient {
             !cmd.bar_types.is_empty(),
             "TxFlow subscription has no bar types"
         );
-        for bar_type in &cmd.bar_types {
-            candle_interval(bar_type)?;
+        let accepted = now_ms();
+        let mut subs = Vec::with_capacity(cmd.bar_types.len());
+        for &bar_type in &cmd.bar_types {
+            let (_, length) = candle_interval(&bar_type)?;
             self.spec(bar_type.instrument_id())?;
+            subs.push((bar_type, interval_open(accepted, length)));
         }
-        self.update_polls(|polls| polls.bars.extend(cmd.bar_types.iter().copied()))
+        self.update_polls(|polls, generation| {
+            for (bar_type, first_open) in subs {
+                polls.bars.insert(
+                    bar_type,
+                    BarSub {
+                        generation,
+                        first_open,
+                    },
+                );
+            }
+        })
     }
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
@@ -471,13 +524,12 @@ impl DataClient for TxflowDataClient {
         let id = request.single_instrument_id()?;
         let spec = self.spec(id)?;
         let client = request.client_id.unwrap_or(self.client_id);
-        let (start, end) = (
-            datetime_to_unix_nanos(request.start),
-            datetime_to_unix_nanos(request.end),
-        );
+        let start = request.start.map(try_datetime_to_unix_nanos).transpose()?;
+        let end = request.end.map(try_datetime_to_unix_nanos).transpose()?;
+        ordered(start, end)?;
         let limit = request.limit.map(NonZeroUsize::get);
         self.response(request.request_id, move |http| async move {
-            let mut trades: Vec<_> = http
+            let trades = http
                 .recent_trades(spec)
                 .await?
                 .into_iter()
@@ -485,14 +537,11 @@ impl DataClient for TxflowDataClient {
                     start.is_none_or(|s| t.ts_event >= s) && end.is_none_or(|e| t.ts_event <= e)
                 })
                 .collect();
-            if let Some(limit) = limit {
-                trades.drain(..trades.len().saturating_sub(limit));
-            }
             Ok(DataResponse::Trades(TradesResponse::new(
                 request.request_id,
                 client,
                 id,
-                trades,
+                keep(trades, limit, start.is_some()),
                 start,
                 end,
                 now(),
@@ -506,42 +555,42 @@ impl DataClient for TxflowDataClient {
         let (_, length) = candle_interval(&bar_type)?;
         let spec = self.spec(bar_type.instrument_id())?;
         let client = request.client_id.unwrap_or(self.client_id);
-        let (start, end) = (
-            datetime_to_unix_nanos(request.start),
-            datetime_to_unix_nanos(request.end),
-        );
+        let start = request.start.map(try_datetime_to_unix_nanos).transpose()?;
+        let end = request.end.map(try_datetime_to_unix_nanos).transpose()?;
+        ordered(start, end)?;
         let limit = request
             .limit
             .map(NonZeroUsize::get)
             .or(start.is_none().then_some(DEFAULT_BARS));
-        let end_ms = end.unwrap_or_else(now).as_u64() / 1_000_000;
-        let count = u64::try_from(limit.unwrap_or(DEFAULT_BARS)).unwrap_or(u64::MAX);
-        let start_ms = start.map_or_else(
-            || end_ms.saturating_sub(count.saturating_add(1).saturating_mul(length)),
-            |s| s.as_u64() / 1_000_000,
+        let upper = end.unwrap_or_else(now);
+        let end_ms = upper.as_u64() / 1_000_000;
+        let first_close = start.map_or_else(
+            || {
+                let count = u64::try_from(limit.unwrap_or(DEFAULT_BARS)).unwrap_or(u64::MAX);
+                end_ms.saturating_sub(count.saturating_mul(length))
+            },
+            |s| s.as_u64().div_ceil(1_000_000),
         );
-        anyhow::ensure!(
-            start_ms <= end_ms,
-            "TxFlow bar request ends before it starts"
-        );
+        let enough = start.and(limit).map(|n| n.saturating_add(1));
         self.response(request.request_id, move |http| async move {
-            let mut bars: Vec<_> = http
-                .bars(spec, bar_type, start_ms, end_ms, false)
+            let bars = http
+                .bars(
+                    spec,
+                    bar_type,
+                    first_close.saturating_sub(length),
+                    end_ms,
+                    false,
+                    enough,
+                )
                 .await?
                 .into_iter()
-                .filter(|bar| {
-                    let close = bar.ts_event.as_u64() / 1_000_000;
-                    close.saturating_sub(length) >= start_ms && close <= end_ms
-                })
+                .filter(|bar| start.is_none_or(|s| bar.ts_event >= s) && bar.ts_event <= upper)
                 .collect();
-            if let Some(limit) = limit {
-                bars.drain(..bars.len().saturating_sub(limit));
-            }
             Ok(DataResponse::Bars(BarsResponse::new(
                 request.request_id,
                 client,
                 bar_type,
-                bars,
+                keep(bars, limit, start.is_some()),
                 start,
                 end,
                 now(),
@@ -620,5 +669,19 @@ impl DataClient for TxflowDataClient {
                 request.params,
             )))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limit_keeps_the_head_from_a_start_and_the_tail_otherwise() -> anyhow::Result<()> {
+        assert_eq!(keep(vec![1, 2, 3, 4], Some(2), true), [1, 2]);
+        assert_eq!(keep(vec![1, 2, 3, 4], Some(2), false), [3, 4]);
+        assert_eq!(keep(vec![1, 2], None, true), [1, 2]);
+        assert!(ordered(Some(2.into()), Some(1.into())).is_err());
+        ordered(Some(1.into()), None)
     }
 }

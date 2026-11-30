@@ -220,7 +220,7 @@ fn subscribe(
         UUID4::new(),
         UnixNanos::default(),
         NonZeroUsize::new(10),
-        true,
+        false,
         None,
         None,
     ))?;

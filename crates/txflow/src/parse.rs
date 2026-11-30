@@ -19,6 +19,8 @@
 //!   `bars` turns the same rows into LAST EXTERNAL bars stamped at the interval close; the row
 //!   still forming has a close after the reply time and is dropped. Quiet intervals arrive as
 //!   flat rows with zero volume and are kept.
+//! - `rest_trades` stamps `ts_init` at the fill time, because Nautilus trims a `TradesResponse`
+//!   to the requested range by `ts_init`.
 //! - `statuses` maps `perpMeta` with delisted rows: `delisted` is not available for trading,
 //!   `haltTrading` is a halt, anything else is trading.
 use std::collections::{HashMap, HashSet};
@@ -463,7 +465,9 @@ pub fn rest_trades(
             row.instrument_id,
             spec.id
         );
-        out.push(row.tick(spec, received)?);
+        let mut tick = row.tick(spec, received)?;
+        tick.ts_init = tick.ts_event;
+        out.push(tick);
     }
     out.sort_by_key(|tick| tick.ts_event);
     Ok(out)
@@ -1172,6 +1176,7 @@ mod tests {
         let trades = rest_trades(body.as_bytes(), spec, 5.into())?;
         let ids: Vec<_> = trades.iter().map(|t| t.trade_id.to_string()).collect();
         assert_eq!(ids, ["400000000000001", "400000000000002"]);
+        assert!(trades.iter().all(|t| t.ts_init == t.ts_event));
         let wrong = body.replace(
             r#""instrumentId":1,"side":"A""#,
             r#""instrumentId":2,"side":"A""#,

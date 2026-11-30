@@ -1,12 +1,15 @@
 //! REST-polled live data. Instrument status comes from `perpMeta` with delisted rows every
 //! `instrument_status_poll_secs`; a new subscription gets the current status at once and later
 //! polls publish changes only. A market missing from `perpMeta` is not available for trading.
-//! Live bars come from `candleSnapshot`: a subscription starts with the interval forming at that
-//! moment, and each interval is read two seconds after it closes. A failed read, or one that does
-//! not yet hold the closed interval, is retried after five seconds.
+//! Live bars come from `candleSnapshot`: a subscription starts with the interval forming when it
+//! was accepted, and each interval is read two seconds after it closes. A failed read, or one that
+//! does not yet hold the closed interval, is retried after five seconds. A missing candle is
+//! waited for three times before it is skipped with a warning. Each subscription carries a
+//! generation, so one removed and added again starts over, and nothing is published for a
+//! subscription removed while its read was in flight.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     time::Duration,
 };
 
@@ -25,16 +28,31 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     http::TxflowHttpClient,
-    parse::{TickSpec, candle_interval, interval_open},
+    parse::{TickSpec, candle_interval},
 };
 
 const BAR_DELAY_MS: u64 = 2_000;
 const RETRY: Duration = Duration::from_secs(5);
+const GAP_TRIES: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BarSub {
+    pub(crate) generation: u64,
+    pub(crate) first_open: u64,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Polls {
-    pub(crate) status: BTreeSet<InstrumentId>,
-    pub(crate) bars: BTreeSet<BarType>,
+    pub(crate) status: BTreeMap<InstrumentId, u64>,
+    pub(crate) bars: BTreeMap<BarType, BarSub>,
+}
+
+impl Polls {
+    fn current_bar(&self, bar_type: BarType, generation: u64) -> bool {
+        self.bars
+            .get(&bar_type)
+            .is_some_and(|sub| sub.generation == generation)
+    }
 }
 
 pub(crate) struct Poller {
@@ -44,10 +62,22 @@ pub(crate) struct Poller {
     pub(crate) status_every: Duration,
 }
 
-#[derive(Default)]
 struct BarMark {
+    generation: u64,
     next_open: u64,
     retry_at: Option<Instant>,
+    gap_tries: u8,
+}
+
+impl BarMark {
+    fn new(sub: BarSub) -> Self {
+        Self {
+            generation: sub.generation,
+            next_open: sub.first_open,
+            retry_at: None,
+            gap_tries: 0,
+        }
+    }
 }
 
 fn later(after: Duration) -> Instant {
@@ -55,13 +85,13 @@ fn later(after: Duration) -> Instant {
     now.checked_add(after).unwrap_or(now)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000
 }
 
 impl Poller {
     pub(crate) async fn run(self, mut rx: watch::Receiver<Polls>, cancel: CancellationToken) {
-        let mut published: HashMap<InstrumentId, MarketStatusAction> = HashMap::new();
+        let mut published: HashMap<InstrumentId, (u64, MarketStatusAction)> = HashMap::new();
         let mut status_due = Instant::now();
         let mut status_retry = Instant::now();
         let mut marks: HashMap<BarType, BarMark> = HashMap::new();
@@ -77,22 +107,32 @@ impl Poller {
                 return;
             }
             let polls = rx.borrow_and_update().clone();
-            published.retain(|id, _| polls.status.contains(id));
-            let fresh = polls.status.iter().any(|id| !published.contains_key(id));
+            published.retain(|id, (generation, _)| polls.status.get(id) == Some(generation));
+            let fresh = polls.status.keys().any(|id| !published.contains_key(id));
             let now = Instant::now();
             if !polls.status.is_empty() && (fresh || now >= status_due) && now >= status_retry {
-                match self.http.statuses().await {
+                let reply = tokio::select! {
+                    () = cancel.cancelled() => return,
+                    reply = self.http.statuses() => reply,
+                };
+                match reply {
                     Ok(venue) => {
                         status_due = later(self.status_every);
                         let received = get_atomic_clock_realtime().get_time_ns();
-                        for &id in &polls.status {
+                        let current = rx.borrow().status.clone();
+                        for (&id, &generation) in &polls.status {
+                            if current.get(&id) != Some(&generation) {
+                                continue;
+                            }
                             let action = self
                                 .specs
                                 .get(&id)
                                 .and_then(|spec| venue.get(&spec.index))
                                 .copied()
                                 .unwrap_or(MarketStatusAction::NotAvailableForTrading);
-                            if published.insert(id, action) != Some(action) {
+                            if published.insert(id, (generation, action))
+                                != Some((generation, action))
+                            {
                                 self.emit(Data::InstrumentStatus(status(id, action, received)));
                             }
                         }
@@ -103,29 +143,26 @@ impl Poller {
                     }
                 }
             }
-            marks.retain(|bar_type, _| polls.bars.contains(bar_type));
-            for &bar_type in &polls.bars {
-                if marks.contains_key(&bar_type) {
-                    continue;
-                }
-                if let Ok((_, length)) = candle_interval(&bar_type) {
-                    let now = now_ms();
-                    marks.insert(
-                        bar_type,
-                        BarMark {
-                            next_open: interval_open(now, length),
-                            retry_at: None,
-                        },
-                    );
-                }
+            marks.retain(|&bar_type, mark| polls.current_bar(bar_type, mark.generation));
+            for (&bar_type, &sub) in &polls.bars {
+                marks.entry(bar_type).or_insert_with(|| BarMark::new(sub));
             }
             for (&bar_type, mark) in &mut marks {
-                self.poll_bars(bar_type, mark).await;
+                self.poll_bars(bar_type, mark, &rx, &cancel).await;
+                if cancel.is_cancelled() {
+                    return;
+                }
             }
         }
     }
 
-    async fn poll_bars(&self, bar_type: BarType, mark: &mut BarMark) {
+    async fn poll_bars(
+        &self,
+        bar_type: BarType,
+        mark: &mut BarMark,
+        rx: &watch::Receiver<Polls>,
+        cancel: &CancellationToken,
+    ) {
         let (Ok((_, length)), Some(&spec)) = (
             candle_interval(&bar_type),
             self.specs.get(&bar_type.instrument_id()),
@@ -139,27 +176,44 @@ impl Poller {
         {
             return;
         }
-        match self
-            .http
-            .bars(spec, bar_type, mark.next_open, now, true)
-            .await
-        {
-            Ok(bars) => {
-                let before = mark.next_open;
-                for bar in bars {
-                    let open = (bar.ts_event.as_u64() / 1_000_000).saturating_sub(length);
-                    if open >= mark.next_open {
-                        mark.next_open = open.saturating_add(length);
-                        self.emit(Data::Bar(bar));
-                    }
-                }
-                mark.retry_at = (mark.next_open == before).then(|| later(RETRY));
-            }
+        let reply = tokio::select! {
+            () = cancel.cancelled() => return,
+            reply = self.http.bars(spec, bar_type, mark.next_open, now, true, None) => reply,
+        };
+        let bars = match reply {
+            Ok(bars) => bars,
             Err(error) => {
                 mark.retry_at = Some(later(RETRY));
                 log::warn!("TxFlow bar poll for {bar_type} failed: {error:#}");
+                return;
             }
+        };
+        if !rx.borrow().current_bar(bar_type, mark.generation) {
+            return;
         }
+        let before = mark.next_open;
+        let mut waiting = false;
+        for bar in bars {
+            let open = (bar.ts_event.as_u64() / 1_000_000).saturating_sub(length);
+            if open < mark.next_open {
+                continue;
+            }
+            if open > mark.next_open {
+                if mark.gap_tries < GAP_TRIES {
+                    mark.gap_tries = mark.gap_tries.saturating_add(1);
+                    waiting = true;
+                    break;
+                }
+                log::warn!(
+                    "TxFlow returned no {bar_type} candle opening at {} ms; skipping it",
+                    mark.next_open
+                );
+            }
+            mark.gap_tries = 0;
+            mark.next_open = open.saturating_add(length);
+            self.emit(Data::Bar(bar));
+        }
+        mark.retry_at = (waiting || mark.next_open == before).then(|| later(RETRY));
     }
 
     fn emit(&self, data: Data) {
@@ -187,6 +241,7 @@ fn status(id: InstrumentId, action: MarketStatusAction, received: UnixNanos) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse::interval_open;
     use anyhow::Context;
     use serde_json::json;
     use tokio::{
@@ -221,8 +276,15 @@ mod tests {
         }
     }
 
+    fn minute(base: u64, offset: u64, close: &str, volume: &str) -> serde_json::Value {
+        let open = offset.saturating_mul(60_000).saturating_add(base);
+        json!({"t":open,"T":open.saturating_add(59_999),"o":"10.0","h":"11.0","l":"9.0","c":close,"v":volume,
+            "n":1,"s":"1","i":"1m"})
+    }
+
     #[tokio::test]
     async fn status_is_sent_once_per_change_and_closed_bars_once() -> anyhow::Result<()> {
+        let base = interval_open(now_ms(), 60_000) - 600_000;
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../test_data/perpMeta.jsonl"))?;
         let mut meta: serde_json::Value =
@@ -236,8 +298,7 @@ mod tests {
             .context("BTC row")?;
         btc["haltTrading"] = json!(true);
         let candles = json!({"success":true,"code":0,"data":[
-            {"t":60_000,"T":119_999,"o":"10.0","h":"11.0","l":"9.0","c":"10.5","v":"1.0","n":2,"s":"1","i":"1m"},
-            {"t":120_000,"T":179_999,"o":"10.5","h":"10.5","l":"10.5","c":"10.5","v":"0","n":0,"s":"1","i":"1m"}]});
+            minute(base, 0, "10.5", "1.0"), minute(base, 1, "10.5", "0")]});
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(serve_info(listener, meta.to_string(), candles.to_string()));
@@ -258,27 +319,32 @@ mod tests {
         let bar_type: BarType = "BTC-USDC.TXFLOW-1-MINUTE-LAST-EXTERNAL"
             .parse()
             .map_err(anyhow::Error::msg)?;
-        let mut mark = BarMark {
-            next_open: 60_000,
-            retry_at: None,
+        let sub = BarSub {
+            generation: 1,
+            first_open: base,
         };
-        poller.poll_bars(bar_type, &mut mark).await;
-        poller.poll_bars(bar_type, &mut mark).await;
-        assert_eq!(mark.next_open, 180_000);
+        let cancel = CancellationToken::new();
+        let (polls, rx) = watch::channel(Polls {
+            bars: BTreeMap::from([(bar_type, sub)]),
+            ..Polls::default()
+        });
+        let mut mark = BarMark::new(sub);
+        poller.poll_bars(bar_type, &mut mark, &rx, &cancel).await;
+        poller.poll_bars(bar_type, &mut mark, &rx, &cancel).await;
+        assert_eq!(mark.next_open, base + 120_000);
         let mut closes = Vec::new();
         while let Ok(Some(DataEvent::Data(Data::Bar(bar)))) =
             timeout(Duration::from_millis(100), events.recv()).await
         {
-            closes.push(bar.ts_event.as_u64() / 1_000_000);
+            closes.push(bar.ts_event.as_u64() / 1_000_000 - base);
         }
-        assert_eq!(closes, [120_000, 180_000]);
+        assert_eq!(closes, [60_000, 120_000]);
 
-        let cancel = CancellationToken::new();
-        let (polls, rx) = watch::channel(Polls::default());
-        let task = tokio::spawn(poller.run(rx, cancel.clone()));
         polls.send_modify(|polls| {
-            polls.status.insert(id);
+            polls.bars.clear();
+            polls.status.insert(id, 1);
         });
+        let task = tokio::spawn(poller.run(rx, cancel.clone()));
         let Some(DataEvent::Data(Data::InstrumentStatus(status))) =
             timeout(Duration::from_secs(5), events.recv()).await?
         else {
@@ -293,6 +359,68 @@ mod tests {
         );
         cancel.cancel();
         task.await?;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_candle_is_waited_for_before_it_is_skipped() -> anyhow::Result<()> {
+        let base = interval_open(now_ms(), 60_000) - 600_000;
+        let candles = json!({"success":true,"code":0,"data":[
+            minute(base, 0, "10.5", "1.0"), minute(base, 2, "10.5", "0")]});
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(serve_info(listener, String::new(), candles.to_string()));
+        let id = crate::instrument_id("BTC-USDC")?;
+        let spec = TickSpec {
+            id,
+            index: 1,
+            tick: "0.1".parse().map_err(anyhow::Error::msg)?,
+            lot: "0.0001".parse().map_err(anyhow::Error::msg)?,
+        };
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let poller = Poller {
+            http: TxflowHttpClient::new(&url, 2)?,
+            specs: HashMap::from([(id, spec)]),
+            sender: EventSender::from(tx),
+            status_every: Duration::from_secs(60),
+        };
+        let bar_type: BarType = "BTC-USDC.TXFLOW-1-MINUTE-LAST-EXTERNAL"
+            .parse()
+            .map_err(anyhow::Error::msg)?;
+        let sub = BarSub {
+            generation: 1,
+            first_open: base,
+        };
+        let cancel = CancellationToken::new();
+        let (polls, rx) = watch::channel(Polls {
+            bars: BTreeMap::from([(bar_type, sub)]),
+            ..Polls::default()
+        });
+        let mut mark = BarMark::new(sub);
+        let mut opens = Vec::new();
+        for _ in 0..=GAP_TRIES {
+            mark.retry_at = None;
+            poller.poll_bars(bar_type, &mut mark, &rx, &cancel).await;
+            opens.push(mark.next_open);
+        }
+        assert_eq!(opens, [60_000, 60_000, 60_000, 180_000].map(|o| base + o));
+        let mut closes = Vec::new();
+        while let Ok(Some(DataEvent::Data(Data::Bar(bar)))) =
+            timeout(Duration::from_millis(100), events.recv()).await
+        {
+            closes.push(bar.ts_event.as_u64() / 1_000_000 - base);
+        }
+        assert_eq!(closes, [60_000, 180_000]);
+        polls.send_modify(|polls| polls.bars.clear());
+        mark.retry_at = None;
+        mark.next_open = base;
+        poller.poll_bars(bar_type, &mut mark, &rx, &cancel).await;
+        assert!(
+            timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err()
+        );
         server.abort();
         Ok(())
     }

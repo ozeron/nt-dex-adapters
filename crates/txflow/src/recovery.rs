@@ -5,8 +5,11 @@
 //! After a reconnect the stream holds new node trades for `RECOVERY_DELAY`, because REST listed
 //! fills 0.8 to 2.6 s after the node sent them. It then reads the latest 300 REST trades,
 //! publishes in time order those at or after the mark that were neither published nor held, and
-//! releases the held trades. When all 300 rows are newer than the mark, older fills may be
-//! missing and `backfill` reports it. Recovered trades keep their REST `tid`.
+//! releases the held trades. When all 300 rows are at or after the mark, older fills may be
+//! missing and `backfill` reports it. Recovered trades keep their REST `tid`. The mark moves only
+//! when a whole REST page decodes, so a failed read can be retried. The recovered fills are kept
+//! on the mark so a node copy processed after the REST reply is dropped rather than repeated.
+//! Held fills persist across reconnects until they are released.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -18,6 +21,7 @@ use crate::parse::{TickSpec, WireTrade, info_data};
 
 pub(crate) const RECOVERY_DELAY: Duration = Duration::from_secs(5);
 pub(crate) const REST_TRADES: usize = 300;
+pub(crate) const RECOVERY_ATTEMPTS: u8 = 3;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct TradeKey {
@@ -46,13 +50,24 @@ impl TradeKey {
 pub(crate) struct Mark {
     time: u64,
     at_time: HashMap<TradeKey, u32>,
+    recovered: HashMap<TradeKey, u32>,
 }
 
 impl Mark {
     pub(crate) fn since(time: u64) -> Self {
         Self {
             time,
-            at_time: HashMap::new(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn take_recovered(&mut self, key: &TradeKey) -> bool {
+        match self.recovered.get_mut(key) {
+            Some(count) if *count > 0 => {
+                *count = count.saturating_sub(1);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -96,16 +111,15 @@ pub(crate) fn backfill(
     rows.sort_by_key(|row| (row.time, row.tid));
     let may_miss_after = rows
         .first()
-        .filter(|oldest| rows.len() >= REST_TRADES && oldest.time > mark.time)
+        .filter(|oldest| rows.len() >= REST_TRADES && oldest.time >= mark.time)
         .map(|_| mark.time);
     let mut skip = mark.at_time.clone();
     for row in held {
         let count = skip.entry(row.key.clone()).or_default();
         *count = count.saturating_add(1);
     }
-    let mut trades = Vec::new();
-    let since = mark.time;
-    for row in rows.iter().filter(|row| row.time >= since) {
+    let mut found = Vec::new();
+    for row in rows.iter().filter(|row| row.time >= mark.time) {
         let key = TradeKey::of(row)?;
         if let Some(count) = skip.get_mut(&key)
             && *count > 0
@@ -113,11 +127,17 @@ pub(crate) fn backfill(
             *count = count.saturating_sub(1);
             continue;
         }
-        trades.push(row.tick(spec, received)?);
-        mark.record(&key);
+        found.push((row.tick(spec, received)?, key));
     }
+    let mut recovered: HashMap<TradeKey, u32> = HashMap::new();
+    for (_, key) in &found {
+        mark.record(key);
+        let count = recovered.entry(key.clone()).or_default();
+        *count = count.saturating_add(1);
+    }
+    mark.recovered = recovered;
     Ok(Backfill {
-        trades,
+        trades: found.into_iter().map(|(tick, _)| tick).collect(),
         may_miss_after,
     })
 }
@@ -192,6 +212,37 @@ mod tests {
             row(5002, 100, "60000.0", "0x1"), row(5001, 100, "60000.0", "0x1")]});
         let out = backfill(&mut mark, &serde_json::to_vec(&body)?, spec, &[], 5.into())?;
         assert_eq!(out.trades.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_that_fails_to_decode_leaves_the_mark_for_a_retry() -> anyhow::Result<()> {
+        let spec = btc()?;
+        let mut mark = Mark::since(50);
+        let body = json!({"success":true,"code":0,"data":[
+            row(5001, 100, "60000.0", "0x1"), row(5002, 200, "60000.05", "0x2")]});
+        assert!(backfill(&mut mark, &serde_json::to_vec(&body)?, spec, &[], 5.into()).is_err());
+        assert_eq!(mark.time, 50);
+        let body = json!({"success":true,"code":0,"data":[
+            row(5001, 100, "60000.0", "0x1"), row(5002, 200, "60000.1", "0x2")]});
+        let out = backfill(&mut mark, &serde_json::to_vec(&body)?, spec, &[], 5.into())?;
+        assert_eq!(out.trades.len(), 2);
+        assert!(mark.take_recovered(&key(200, "60000.1", "0x2")?));
+        assert!(!mark.take_recovered(&key(200, "60000.1", "0x2")?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_page_starting_at_the_mark_reports_possible_loss() -> anyhow::Result<()> {
+        let spec = btc()?;
+        let mut mark = Mark::since(0);
+        mark.record(&key(1000, "60000.0", "0x9")?);
+        let rows: Vec<_> = (0..300_u64)
+            .map(|i| row(9000 + i, 1000, "60000.0", "0x9"))
+            .collect();
+        let body = json!({"success":true,"code":0,"data":rows});
+        let out = backfill(&mut mark, &serde_json::to_vec(&body)?, spec, &[], 5.into())?;
+        assert_eq!(out.may_miss_after, Some(1000));
         Ok(())
     }
 

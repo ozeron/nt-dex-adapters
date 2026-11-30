@@ -3,6 +3,7 @@
 //! 200 per side and appends those Deletes to the same batch. Levels that come back into the
 //! window are sent again by the venue. Against same-`seq` venue snapshots the trimmed ladder was
 //! identical or matched after the next delta; the untrimmed one kept stale levels.
+//! A frame that leaves the ladder crossed is refused, which resets the book and resubscribes.
 //! The ladder also gives the top ten levels with their order counts for `OrderBookDepth10`,
 //! emitted only when they change.
 
@@ -81,6 +82,15 @@ impl Ladder {
                 Quantity::zero(spec.lot.precision),
                 0,
             ));
+        }
+        if let (Some((bid, _)), Some((ask, _))) =
+            (self.bids.last_key_value(), self.asks.first_key_value())
+        {
+            anyhow::ensure!(
+                bid < ask,
+                "crossed TxFlow book for {} at {bid}/{ask}",
+                spec.id
+            );
         }
         if evicted.is_empty() {
             return Ok(Some(batch));
@@ -270,6 +280,21 @@ mod tests {
         assert_eq!(
             depth.bids.first().map(|o| o.price.to_string()),
             Some("99.0".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_linked_delta_that_crosses_the_book_is_refused() -> anyhow::Result<()> {
+        let spec = btc()?;
+        let mut ladder = Ladder::default();
+        let raw = frame("snapshot", 1, &[(99, "1.0")], &[(100, "1.0")]);
+        ladder.apply(&serde_json::from_str(&raw)?, spec, 0.into())?;
+        let cross = frame("delta", 2, &[(101, "1.0")], &[]);
+        assert!(
+            ladder
+                .apply(&serde_json::from_str(&cross)?, spec, 0.into())
+                .is_err()
         );
         Ok(())
     }
