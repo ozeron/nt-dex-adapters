@@ -2,9 +2,12 @@
 //! latest 300 trades of one market, candles as bars, and one-minute candle statistics
 //! (`[start_ms, end_ms)`) used to reconcile recorded trade counts. Candle reads are split into
 //! windows of at most 3,000 intervals. Cloudflare in front of the API rejects requests without a
-//! User-Agent, so one is always sent.
+//! User-Agent, so one is always sent. The venue allows 50 `/info` requests per second per IP;
+//! every clone of one client shares a 40 per second quota, so a reconnect that recovers trades
+//! for many markets queues instead of bursting. A 429 is retried after its `Retry-After`, or
+//! after an exponential backoff when that is shorter, up to three times.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroU32, time::Duration};
 
 use anyhow::Context;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
@@ -14,13 +17,16 @@ use nautilus_model::{
     instruments::InstrumentAny,
     orderbook::OrderBook,
 };
-use nautilus_network::http::HttpClient;
+use nautilus_network::{http::HttpClient, ratelimiter::quota::Quota};
 use serde_json::json;
 use url::Url;
 
 use crate::parse::{self, CandleStat, TickSpec};
 
 const API_VERSION: &str = "2026-08-16";
+const INFO_KEY: &str = "txflow-info";
+const INFO_PER_SECOND: NonZeroU32 = NonZeroU32::new(40).expect("non-zero");
+const RATE_LIMIT_RETRIES: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct TxflowHttpClient {
@@ -44,23 +50,43 @@ impl TxflowHttpClient {
                 .join("/info")?,
             client: HttpClient::builder()
                 .headers(headers)
+                .header_keys(vec!["retry-after".to_owned()])
+                .keyed_quotas(vec![(
+                    INFO_KEY.to_owned(),
+                    Quota::per_second(INFO_PER_SECOND).context("invalid TxFlow /info quota")?,
+                )])
                 .timeout_secs(timeout_secs)
                 .build()?,
         })
     }
 
     async fn post(&self, body: &serde_json::Value) -> anyhow::Result<(Vec<u8>, UnixNanos)> {
-        let response = self
-            .client
-            .post(
-                self.info.to_string(),
-                None,
-                None,
-                Some(serde_json::to_vec(body)?),
-                None,
-                None,
-            )
-            .await?;
+        let payload = serde_json::to_vec(body)?;
+        let mut attempt = 0_u32;
+        let response = loop {
+            let response = self
+                .client
+                .post(
+                    self.info.to_string(),
+                    None,
+                    None,
+                    Some(payload.clone()),
+                    None,
+                    Some(vec![INFO_KEY.to_owned()]),
+                )
+                .await?;
+            if response.status.as_u16() != 429 || attempt >= RATE_LIMIT_RETRIES {
+                break response;
+            }
+            let wait = retry_after(&response.headers).max(Duration::from_secs(1 << attempt));
+            log::warn!(
+                "TxFlow /info {} rate limited; retrying in {}s",
+                body.get("type").unwrap_or(&serde_json::Value::Null),
+                wait.as_secs()
+            );
+            tokio::time::sleep(wait).await;
+            attempt = attempt.saturating_add(1);
+        };
         let received = get_atomic_clock_realtime().get_time_ns();
         anyhow::ensure!(
             response.status.is_success(),
@@ -155,6 +181,14 @@ impl TxflowHttpClient {
     }
 }
 
+fn retry_after(headers: &HashMap<String, String>) -> Duration {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+        .map_or(Duration::ZERO, Duration::from_secs)
+}
+
 fn candle_windows(start: u64, end: u64) -> anyhow::Result<impl Iterator<Item = (u64, u64)>> {
     anyhow::ensure!(
         start <= end && start.is_multiple_of(60_000) && end.is_multiple_of(60_000),
@@ -204,6 +238,91 @@ fn minute_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn a_rate_limited_read_waits_for_retry_after() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let limited = r#"{"success":false,"code":10000,"message":"rate limit exceeded"}"#;
+            let ok = r#"{"success":true,"code":0,"data":[]}"#;
+            for (status, extra, body) in [
+                ("429 Too Many Requests", "Retry-After: 2\r\n", limited),
+                ("200 OK", "", ok),
+            ] {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    anyhow::ensure!(socket.read_buf(&mut request).await? > 0, "short request");
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await?;
+            }
+            anyhow::Ok(())
+        });
+        let http = TxflowHttpClient::new(&url, 5)?;
+        let started = std::time::Instant::now();
+        let (body, _) = http.recent_trades_raw(1).await?;
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert_eq!(body, br#"{"success":true,"code":0,"data":[]}"#);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clones_share_one_info_quota() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await?;
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"}") {
+                        if socket.read_buf(&mut request).await? == 0 {
+                            return anyhow::Ok(());
+                        }
+                    }
+                    let body = r#"{"success":true,"code":0,"data":[]}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(reply.as_bytes()).await?;
+                    anyhow::Ok(())
+                });
+            }
+            #[expect(unreachable_code, reason = "the accept loop runs until aborted")]
+            anyhow::Ok(())
+        });
+        let http = TxflowHttpClient::new(&url, 5)?;
+        let started = std::time::Instant::now();
+        let mut reads = tokio::task::JoinSet::new();
+        for index in 0..60_u64 {
+            let http = http.clone();
+            reads.spawn(async move { http.recent_trades_raw(index).await });
+        }
+        while let Some(read) = reads.join_next().await {
+            read??;
+        }
+        assert!(started.elapsed() >= Duration::from_millis(450));
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn retry_after_reads_whole_seconds_in_any_case() {
+        let headers = HashMap::from([("Retry-After".to_owned(), " 3 ".to_owned())]);
+        assert_eq!(retry_after(&headers), Duration::from_secs(3));
+        assert_eq!(retry_after(&HashMap::new()), Duration::ZERO);
+    }
 
     #[test]
     fn long_candle_queries_use_adjacent_bounded_windows() -> anyhow::Result<()> {
