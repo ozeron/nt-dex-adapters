@@ -1,9 +1,11 @@
 """Archive public GRVT market-data frames with connection IDs and recovery markers.
 
-Rows are gzip JSONL: ts_recv_ns, source, connection, kind (ws|meta|rest), raw.
-The socket reconnects after a close, an error, or a per-selector sequence gap,
-so a long session also records restart snapshots. SIGTERM, SIGHUP and SIGINT
-close the archive cleanly and record the signal in the `session_end` row.
+Rows are gzip JSONL: ts_recv_ns, source, connection, kind (ws|meta|rest), raw. Subscriptions use
+global sequence numbers. A broken prev_sequence_number chain records a `gap` row and resubscribes
+that selector on the same socket (`resubscribe` row); frames of the old subscription that arrive
+before the new reply are skipped. More than three resubscriptions of one selector within a minute,
+a close or an error reconnects. SIGTERM, SIGHUP and SIGINT close the archive cleanly and record the
+signal in the `session_end` row.
 """
 
 import argparse
@@ -31,6 +33,11 @@ def rest(path, body):
         return response.read().decode()
 
 
+def subscribe(stream, selectors, ident):
+    return json.dumps(dict(jsonrpc="2.0", method="subscribe", id=ident,
+                           params=dict(stream=stream, selectors=selectors, use_global_sequence_number=True)))
+
+
 async def run(args, archive):
     deadline = time.monotonic() + args.seconds
     epoch = 0
@@ -46,16 +53,16 @@ async def run(args, archive):
               rest("all_instruments", {"kind": ["PERPETUAL"], "is_active": True}))
         while time.monotonic() < deadline:
             epoch += 1
-            last = {}
+            state = {}
+            resyncs = {}
+            ident = 0
             try:
                 async with connect(WS_URL, ping_interval=10, ping_timeout=5, close_timeout=1,
                                    max_size=None, user_agent_header="nt-dex-capture") as socket:
                     write(epoch, "meta", "ws_open", WS_URL)
-                    for index, (stream, rate) in enumerate(STREAMS):
-                        selectors = [f"{symbol}@{rate}" for symbol in args.symbol]
-                        await socket.send(json.dumps(dict(jsonrpc="2.0", method="subscribe",
-                                                          params=dict(stream=stream, selectors=selectors),
-                                                          id=index + 1)))
+                    for stream, rate in STREAMS:
+                        ident += 1
+                        await socket.send(subscribe(stream, [f"{symbol}@{rate}" for symbol in args.symbol], ident))
                     while (remaining := deadline - time.monotonic()) > 0:
                         raw = await asyncio.wait_for(socket.recv(), timeout=min(remaining, 30))
                         write(epoch, "ws", WS_URL, raw)
@@ -64,20 +71,34 @@ async def run(args, archive):
                             raise ValueError(raw)
                         if "result" in frame:
                             result = frame["result"]
-                            for sub, first in zip(result.get("subs", []), result.get("first_sequence_number", [])):
-                                last[(result["stream"], sub)] = int(first) - 1
+                            for sub, latest in zip(result.get("subs", []), result.get("latest_sequence_number", [])):
+                                state[(result["stream"], sub)] = dict(latest=int(latest), last=None, snapshot=False)
                             continue
                         key = (frame["stream"], frame["selector"])
-                        seq = int(frame["sequence_number"])
-                        if seq == 0 or key not in last:
+                        seq, prev = int(frame["sequence_number"]), int(frame["prev_sequence_number"])
+                        entry = state.get(key)
+                        if entry is None:
                             continue
-                        if seq <= last[key]:
-                            write(epoch, "meta", "duplicate", f"{key} {seq} <= {last[key]}")
-                        elif seq != last[key] + 1:
-                            write(epoch, "meta", "gap", f"{key} {last[key]} -> {seq}")
-                            raise ValueError(f"sequence gap {key}")
-                        else:
-                            last[key] = seq
+                        if seq == 0:
+                            entry["snapshot"] = True
+                            continue
+                        last = entry["last"] if entry["last"] is not None else entry["latest"]
+                        if seq <= last:
+                            write(epoch, "meta", "duplicate", f"{key} {seq} <= {last}")
+                            continue
+                        chained = prev <= entry["latest"] if entry["last"] is None else prev == entry["last"]
+                        if entry["snapshot"] and chained:
+                            entry["last"] = seq
+                            continue
+                        write(epoch, "meta", "gap", f"{key} last {last} -> seq {seq} prev {prev}")
+                        recent = [t for t in resyncs.get(key, []) if time.monotonic() - t < 60] + [time.monotonic()]
+                        resyncs[key] = recent
+                        if len(recent) > 3:
+                            raise ValueError(f"repeated sequence gaps {key}")
+                        del state[key]
+                        ident += 1
+                        await socket.send(subscribe(key[0], [key[1]], ident))
+                        write(epoch, "meta", "resubscribe", f"{key}")
             except (OSError, ValueError, asyncio.TimeoutError, WebSocketException) as error:
                 if isinstance(error, asyncio.TimeoutError) and time.monotonic() >= deadline:
                     break
