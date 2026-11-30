@@ -1,16 +1,17 @@
 //! Native GRVT market identity, fixed-point parsing and wire timestamps.
-//! Prices and sizes must sit exactly on the instrument tick and lot; reference prices
-//! (mark, index) keep their nine published decimals.
+//! Prices and sizes must sit exactly on the instrument tick and base-decimal step; reference
+//! prices (mark, index) keep GRVT's nine published decimals at precision 9.
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol, Venue},
-    types::{Price, Quantity, fixed::FIXED_PRECISION},
+    types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
 
 pub const GRVT: &str = "GRVT";
+pub(crate) const REFERENCE_DECIMALS: u8 = 9;
 
 pub(crate) fn venue() -> Venue {
     Venue::new(GRVT)
@@ -58,8 +59,8 @@ pub(crate) fn price(value: &str, tick: Price) -> anyhow::Result<Price> {
         .context("invalid GRVT price")
 }
 
-pub(crate) fn size(value: &str, lot: Quantity) -> anyhow::Result<Quantity> {
-    Quantity::from_decimal_dp(on_step(value, lot.as_decimal())?, lot.precision)
+pub(crate) fn size(value: &str, step: Quantity) -> anyhow::Result<Quantity> {
+    Quantity::from_decimal_dp(on_step(value, step.as_decimal())?, step.precision)
         .context("invalid GRVT quantity")
 }
 
@@ -70,10 +71,10 @@ pub(crate) fn is_zero(value: &str) -> anyhow::Result<bool> {
 pub(crate) fn reference_price(value: &str) -> anyhow::Result<Price> {
     let decimal = Decimal::from_str_exact(value)?;
     anyhow::ensure!(
-        decimal > Decimal::ZERO && decimal.normalize().scale() <= u32::from(FIXED_PRECISION),
-        "unrepresentable GRVT reference price {value}"
+        decimal > Decimal::ZERO && decimal.normalize().scale() <= u32::from(REFERENCE_DECIMALS),
+        "GRVT reference price {value} has more than {REFERENCE_DECIMALS} decimals"
     );
-    Ok(Price::from_decimal_dp(decimal, FIXED_PRECISION)?)
+    Ok(Price::from_decimal_dp(decimal, REFERENCE_DECIMALS)?)
 }
 
 pub(crate) fn nanos(value: &str) -> anyhow::Result<UnixNanos> {

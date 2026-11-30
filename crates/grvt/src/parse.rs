@@ -1,8 +1,9 @@
 //! Pure GRVT `full` encoding decoders: instruments, JSON-RPC envelopes, `v1.book.d` snapshots and
 //! deltas, `v1.trade`, and the merged `v1.mini.d` / `v1.ticker.d` state. No network or clock access;
 //! callers pass the local receive time. Numeric fields are accepted as JSON strings or numbers
-//! because the docs show both. `min_size` is the size step: every REST book level and recent trade
-//! of all 184 perpetuals matched it on 2026-11-29. Ticker `funding_rate` is in percentage points
+//! because the docs show both. Market-data sizes use the instrument's `base_decimals`: fills and
+//! candle volumes can be finer than `min_size` (BTC trade `224714403-1` was 0.000552948), so
+//! `min_size` is only the order lot and minimum. Ticker `funding_rate` is in percentage points
 //! (the REST funding history says so and carries the same values), so it is divided by 100.
 use std::collections::HashSet;
 
@@ -16,7 +17,7 @@ use nautilus_model::{
     enums::{AggressorSide, BookAction, OrderSide, RecordFlag},
     identifiers::{InstrumentId, Symbol, TradeId},
     instruments::{CryptoPerpetual, InstrumentAny},
-    types::{Currency, Money, Price, Quantity},
+    types::{Currency, Money, Price, Quantity, fixed::FIXED_PRECISION},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
@@ -30,7 +31,8 @@ use crate::common::{
 pub struct TickSpec {
     pub id: InstrumentId,
     pub tick: Price,
-    pub lot: Quantity,
+    pub size: Quantity,
+    pub min_size: Quantity,
     pub funding_minutes: Option<u16>,
 }
 
@@ -60,6 +62,7 @@ struct WireInstrument<'a> {
     min_size: Text<'a>,
     #[serde(borrow)]
     min_notional: Option<Text<'a>>,
+    base_decimals: u8,
     funding_interval_hours: Option<u16>,
     status: Option<&'a str>,
 }
@@ -90,7 +93,16 @@ pub fn instruments(body: &[u8], received: UnixNanos) -> anyhow::Result<Vec<Listi
             "GRVT instrument and currency pair differ for {id}"
         );
         let tick: Price = increment(row.tick_size.0)?;
-        let lot: Quantity = increment(row.min_size.0)?;
+        let min_size: Quantity = increment(row.min_size.0)?;
+        anyhow::ensure!(
+            row.base_decimals <= FIXED_PRECISION.min(9) && min_size.precision <= row.base_decimals,
+            "GRVT base decimals {} do not cover min size {min_size} for {id}",
+            row.base_decimals
+        );
+        let step = Quantity::from_decimal_dp(
+            Decimal::new(1, u32::from(row.base_decimals)),
+            row.base_decimals,
+        )?;
         let quote = Currency::get_or_create_crypto(row.quote);
         let min_notional = row
             .min_notional
@@ -110,11 +122,11 @@ pub fn instruments(body: &[u8], received: UnixNanos) -> anyhow::Result<Vec<Listi
             .settlement_currency(quote)
             .is_inverse(false)
             .price_precision(tick.precision)
-            .size_precision(lot.precision)
+            .size_precision(step.precision)
             .price_increment(tick)
-            .size_increment(lot)
-            .lot_size(lot)
-            .min_quantity(lot)
+            .size_increment(step)
+            .lot_size(min_size)
+            .min_quantity(min_size)
             .maybe_min_notional(min_notional)
             .ts_event(received)
             .ts_init(received)
@@ -125,7 +137,8 @@ pub fn instruments(body: &[u8], received: UnixNanos) -> anyhow::Result<Vec<Listi
             spec: TickSpec {
                 id,
                 tick,
-                lot,
+                size: step,
+                min_size,
                 funding_minutes: row
                     .funding_interval_hours
                     .and_then(|hours| hours.checked_mul(60)),
@@ -198,6 +211,7 @@ pub(crate) struct Message<'a> {
     pub error: Option<&'a RawValue>,
     pub code: Option<i64>,
     pub method: Option<&'a str>,
+    pub id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,7 +255,10 @@ pub(crate) enum Frame<'a> {
         prev: u64,
         feed: &'a str,
     },
-    Subscribed(SubscribeResult<'a>),
+    Subscribed {
+        request: Option<u64>,
+        result: SubscribeResult<'a>,
+    },
     Other,
 }
 
@@ -274,7 +291,10 @@ pub(crate) fn frame(text: &str) -> anyhow::Result<Frame<'_>> {
     {
         let result: SubscribeResult = serde_json::from_str(result.get())?;
         if Stream::from_wire(result.stream).is_some() {
-            return Ok(Frame::Subscribed(result));
+            return Ok(Frame::Subscribed {
+                request: message.id,
+                result,
+            });
         }
     }
     Ok(Frame::Other)
@@ -344,7 +364,7 @@ impl WireBook<'_> {
                     spec.id
                 );
                 previous = Some(px);
-                let order = BookOrder::new(side, px, size(level.size.0, spec.lot)?, 0);
+                let order = BookOrder::new(side, px, size(level.size.0, spec.size)?, 0);
                 deltas.push(OrderBookDelta::new_checked(
                     spec.id,
                     BookAction::Add,
@@ -382,9 +402,9 @@ impl WireBook<'_> {
             for level in levels {
                 let px = price(level.price.0, spec.tick)?;
                 let (action, amount) = if is_zero(level.size.0)? {
-                    (BookAction::Delete, Quantity::zero(spec.lot.precision))
+                    (BookAction::Delete, Quantity::zero(spec.size.precision))
                 } else {
-                    (BookAction::Update, size(level.size.0, spec.lot)?)
+                    (BookAction::Update, size(level.size.0, spec.size)?)
                 };
                 deltas.push(OrderBookDelta::new_checked(
                     spec.id,
@@ -454,7 +474,7 @@ impl WireTrade<'_> {
         TradeTick::new_checked(
             spec.id,
             price(self.price.0, spec.tick)?,
-            size(self.size.0, spec.lot)?,
+            size(self.size.0, spec.size)?,
             if self.is_taker_buyer {
                 AggressorSide::Buy
             } else {
@@ -495,13 +515,6 @@ fn nonempty(field: Option<Text<'_>>) -> Option<&str> {
     field.map(|value| value.0).filter(|value| !value.is_empty())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Prices {
-    pub quote: bool,
-    pub mark: bool,
-    pub index: bool,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct TopOfBook {
     bid_price: Option<Price>,
@@ -522,7 +535,7 @@ fn optional_size(value: &str, spec: TickSpec) -> anyhow::Result<Option<Quantity>
     if value.is_empty() || is_zero(value)? {
         return Ok(None);
     }
-    size(value, spec.lot).map(Some)
+    size(value, spec.size).map(Some)
 }
 
 impl TopOfBook {
@@ -531,7 +544,7 @@ impl TopOfBook {
         feed: &str,
         snapshot: bool,
         spec: TickSpec,
-        wanted: Prices,
+        wants: impl Fn(Channel) -> bool,
         received: UnixNanos,
     ) -> anyhow::Result<Vec<Data>> {
         let wire: WireTicker = serde_json::from_str(feed)?;
@@ -557,7 +570,7 @@ impl TopOfBook {
             self.ask_size = optional_size(value.0, spec)?;
         }
         let mut out = Vec::new();
-        if wanted.quote
+        if wants(Channel::Quotes)
             && let (Some((bid, bid_size)), Some((ask, ask_size))) = (
                 self.bid_price.zip(self.bid_size),
                 self.ask_price.zip(self.ask_size),
@@ -570,7 +583,7 @@ impl TopOfBook {
                 spec.id, bid, ask, bid_size, ask_size, event, received,
             )?));
         }
-        if wanted.mark
+        if wants(Channel::Mark)
             && let Some(value) = nonempty(wire.mark_price)
         {
             out.push(Data::MarkPrice(MarkPriceUpdate::new(
@@ -580,7 +593,7 @@ impl TopOfBook {
                 received,
             )));
         }
-        if wanted.index
+        if wants(Channel::Index)
             && let Some(value) = nonempty(wire.index_price)
         {
             out.push(Data::IndexPrice(IndexPriceUpdate::new(
@@ -709,7 +722,12 @@ mod tests {
             anyhow::bail!("not a perpetual")
         };
         assert_eq!(perp.price_increment.to_string(), "0.1");
-        assert_eq!(perp.size_increment.to_string(), "0.001");
+        assert_eq!(perp.size_increment.to_string(), "0.000000001");
+        assert_eq!(
+            perp.min_quantity.map(|q| q.to_string()).as_deref(),
+            Some("0.001")
+        );
+        assert_eq!(perp.lot_size.to_string(), "0.001");
         assert_eq!(perp.settlement_currency.code.as_str(), "USDT");
         assert_eq!(
             perp.min_notional.map(|m| m.to_string()).as_deref(),
@@ -718,8 +736,8 @@ mod tests {
         assert_eq!(btc.spec.funding_minutes, Some(480));
         let ada = spec("ADA_USDT_Perp")?;
         assert_eq!(
-            (ada.lot.to_string(), ada.lot.precision),
-            ("1".to_owned(), 0)
+            (ada.min_size.to_string(), ada.size.precision),
+            ("1".to_owned(), 6)
         );
         Ok(())
     }
@@ -729,7 +747,7 @@ mod tests {
         let spec = spec("SOL_USDT_Perp")?;
         let mut lines = rows(include_str!("../test_data/startup-book-SOL.jsonl"))?.into_iter();
         let (_, ack) = lines.next().context("missing ack")?;
-        let Frame::Subscribed(result) = frame(&ack)? else {
+        let Frame::Subscribed { result, .. } = frame(&ack)? else {
             anyhow::bail!("expected subscribe ack")
         };
         let (_, latest, snapshots) = result
@@ -795,18 +813,13 @@ mod tests {
     fn mini_ticker_merges_partial_deltas_into_quotes() -> anyhow::Result<()> {
         let spec = spec("BTC_USDT_Perp")?;
         let mut state = TopOfBook::default();
-        let wanted = Prices {
-            quote: true,
-            mark: true,
-            index: true,
-        };
         let mut quotes = 0;
         let mut marks = 0;
         for (received, raw) in rows(include_str!("../test_data/mini-BTC.jsonl"))? {
             let Ok((_, sequence, _, body)) = feed(&raw) else {
                 continue;
             };
-            for data in state.apply(&body, sequence == 0, spec, wanted, received)? {
+            for data in state.apply(&body, sequence == 0, spec, |_| true, received)? {
                 match data {
                     Data::Quote(quote) => {
                         assert!(quote.bid_price < quote.ask_price);
@@ -814,7 +827,7 @@ mod tests {
                         quotes += 1;
                     }
                     Data::MarkPrice(mark) => {
-                        assert!(mark.value.as_decimal().normalize().scale() <= 9);
+                        assert_eq!(mark.value.precision, 9);
                         assert_eq!(mark.ts_init, received);
                         marks += 1;
                     }
@@ -855,6 +868,54 @@ mod tests {
         assert_eq!(wire.funding_rate, Some(Text("0.0003")));
         assert_eq!(wire.best_bid_price, Some(Text("")));
         assert_eq!(nonempty(wire.best_bid_price), None);
+        Ok(())
+    }
+
+    #[test]
+    fn fills_finer_than_min_size_keep_base_precision() -> anyhow::Result<()> {
+        let spec = spec("BTC_USDT_Perp")?;
+        let wire: WireTrade = serde_json::from_str(
+            r#"{"event_time":"1795600000000000000","instrument":"BTC_USDT_Perp",
+            "is_taker_buyer":false,"size":"0.000552948","price":"60383.0",
+            "trade_id":"224714403-1"}"#,
+        )?;
+        let tick = wire.tick(spec, UnixNanos::from(1_795_600_000_000_000_001))?;
+        assert_eq!(
+            (tick.size.to_string(), tick.size.precision),
+            ("0.000552948".to_owned(), 9)
+        );
+        assert!(
+            serde_json::from_str::<WireTrade>(
+                r#"{"event_time":"1","instrument":"BTC_USDT_Perp","is_taker_buyer":true,
+                "size":"0.0000000001","price":"60383.0","trade_id":"1-1"}"#
+            )?
+            .tick(spec, UnixNanos::from(1))
+            .is_err(),
+            "a size beyond base_decimals must be rejected"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quote_only_subscriber_ignores_unrequested_reference_fields() -> anyhow::Result<()> {
+        let spec = spec("BTC_USDT_Perp")?;
+        let mut state = TopOfBook::default();
+        let feed = r#"{"event_time":"1795600000000000000","instrument":"BTC_USDT_Perp",
+            "best_bid_price":"100.0","best_bid_size":"1.0","best_ask_price":"100.1",
+            "best_ask_size":"2.0","mark_price":"0.0000000001","index_price":"bad"}"#;
+        let data = state.apply(
+            feed,
+            true,
+            spec,
+            |channel| channel == Channel::Quotes,
+            UnixNanos::from(1),
+        )?;
+        assert!(matches!(data.as_slice(), [Data::Quote(_)]));
+        assert!(
+            state
+                .apply(feed, true, spec, |_| true, UnixNanos::from(1))
+                .is_err()
+        );
         Ok(())
     }
 }

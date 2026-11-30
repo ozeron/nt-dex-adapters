@@ -263,7 +263,7 @@ async fn main() -> anyhow::Result<()> {
         ["record-qfex", dir, args @ ..] => qfex::record(dir, args).await,
         ["replay-qfex", dir] => ondo::replay_venue(dir, nt_dex_qfex::QFEX),
         ["record-grvt", dir, args @ ..] => grvt::record(dir, args).await,
-        ["replay-grvt", dir] => ondo::replay_venue(dir, nt_dex_grvt::GRVT),
+        ["replay-grvt", dir] => grvt::replay(dir),
         ["reconcile-grvt", dir] => grvt::reconcile(dir).await,
         ["record-ondo", catalog_dir, args @ ..] => ondo::record(catalog_dir, args).await,
         [

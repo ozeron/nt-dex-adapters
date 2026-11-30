@@ -3,21 +3,25 @@
 //! Nautilus channels map onto four venue streams: depth to `v1.book.d@<rate>` (full-depth
 //! snapshot, then deltas), trades to `v1.trade@<snapshot>`, quotes/mark/index to the raw
 //! `v1.mini.d@0` and funding to `v1.ticker.d@1000`. Every subscribe asks for global sequence
-//! numbers. Its reply, and the single book, mini or ticker snapshot, must arrive within the I/O
-//! timeout. Trade snapshots are not timed: the venue paces up to 500 historical prints per
-//! selector, and on 2026-11-30 some took longer than 15 seconds.
-//! - A broken `prev_sequence_number` chain, a delta before its snapshot, or a book, mini or ticker
-//!   payload that does not decode resubscribes only that selector on the same socket. Its next
-//!   snapshot replaces the state (a book restarts with a Clear) and a trade snapshot recovers
-//!   missed prints. Other selectors keep streaming.
+//! numbers, and each selector only accepts the reply to its latest request id. That reply, and the
+//! single book, mini or ticker snapshot, must arrive within the I/O timeout. Trade snapshots are
+//! not timed: the venue paces up to 500 historical prints per selector, and on 2026-11-30 some
+//! took longer than 15 seconds.
+//! - A broken `prev_sequence_number` chain, a delta before the declared snapshot is complete, a
+//!   book, mini or ticker payload that does not decode, or a book batch that would leave the local
+//!   book crossed resubscribes only that selector on the same socket, before anything from the
+//!   rejected frame is published. Its next snapshot replaces the state (a book restarts with a
+//!   Clear) and a trade snapshot recovers missed prints. Other selectors keep streaming.
+//! - Changed instrument definitions from a refresh resubscribe that instrument's selectors.
 //! - More than `MAX_RESYNCS` resubscriptions of one selector within `RESYNC_WINDOW`, a missing
 //!   reply or snapshot, a heartbeat timeout or a close reconnects with backoff and resubscribes
 //!   everything.
-//! - A misfit trade payload is logged with its raw frame and dropped. Set `debug_frames` to log
-//!   every raw frame.
+//! - A misfit trade payload is logged with its raw frame and dropped before it can move the trade
+//!   watermark. Set `debug_frames` to log every raw frame.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -25,11 +29,13 @@ use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_model::{data::Data, identifiers::InstrumentId};
+use nautilus_model::{
+    data::Data, enums::BookType, identifiers::InstrumentId, orderbook::OrderBook,
+};
 use serde_json::json;
 use tokio::{
     net::TcpStream,
-    sync::watch,
+    sync::{mpsc, watch},
     time::{Instant, interval, sleep, timeout},
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
@@ -38,7 +44,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::GrvtDataClientConfig,
     parse::{
-        self, Channel, Frame, Funding, Prices, Stream, TickSpec, TopOfBook, WireBook, WireTrade,
+        self, Channel, Frame, Funding, Stream, SubscribeResult, TickSpec, TopOfBook, WireBook,
+        WireTrade,
     },
     sync::{Selector, Step, TradeWatermark},
 };
@@ -47,13 +54,14 @@ const MAX_RESYNCS: usize = 3;
 const RESYNC_WINDOW: Duration = Duration::from_mins(1);
 
 pub(crate) type Demand = BTreeSet<(Channel, InstrumentId)>;
+pub(crate) type Specs = Arc<RwLock<HashMap<String, TickSpec>>>;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Wire = BTreeSet<(Stream, InstrumentId)>;
 type Key = (Stream, String);
 
 pub(crate) struct Feed {
     pub config: GrvtDataClientConfig,
-    pub instruments: HashMap<String, TickSpec>,
+    pub instruments: Specs,
     pub sender: EventSender<DataEvent>,
     pub cancel: CancellationToken,
 }
@@ -65,11 +73,13 @@ struct Continuity {
 
 #[derive(Default)]
 struct Connection {
+    request: u64,
     selectors: HashMap<Key, Selector>,
     pending: HashMap<Key, Instant>,
     resyncs: HashMap<Key, Vec<Instant>>,
     tops: HashMap<InstrumentId, TopOfBook>,
     funding: HashMap<InstrumentId, Funding>,
+    books: HashMap<InstrumentId, OrderBook>,
 }
 
 struct Resync {
@@ -78,10 +88,13 @@ struct Resync {
     reason: String,
 }
 
-fn subscribe(request: u32, stream: Stream, selectors: &[String]) -> serde_json::Value {
-    json!({"jsonrpc": "2.0", "method": "subscribe", "id": request,
-        "params": {"stream": stream.wire(), "selectors": selectors,
-            "use_global_sequence_number": true}})
+struct Update<'a> {
+    stream: Stream,
+    feed: &'a str,
+    snapshot: Option<bool>,
+    sequence: u64,
+    spec: TickSpec,
+    received: UnixNanos,
 }
 
 fn wire(demand: &Demand) -> Wire {
@@ -89,6 +102,41 @@ fn wire(demand: &Demand) -> Wire {
         .iter()
         .map(|&(channel, id)| (channel.stream(), id))
         .collect()
+}
+
+impl Connection {
+    fn next_request(&mut self) -> u64 {
+        self.request = self.request.wrapping_add(1);
+        self.request
+    }
+
+    fn requested(
+        &mut self,
+        key: &Key,
+        request: u64,
+        continuity: &mut Continuity,
+        id: InstrumentId,
+    ) {
+        self.selectors
+            .entry(key.clone())
+            .or_default()
+            .requested(request);
+        self.pending.insert(key.clone(), Instant::now());
+        if key.0 == Stream::Trade {
+            continuity.trades.entry(id).or_default().subscribed();
+        }
+    }
+
+    fn retire(&mut self, key: &Key, continuity: &mut Continuity, id: InstrumentId) {
+        self.selectors.remove(key);
+        self.pending.remove(key);
+        match key.0 {
+            Stream::Book => drop(self.books.remove(&id)),
+            Stream::Mini => drop(self.tops.remove(&id)),
+            Stream::Ticker => drop(self.funding.remove(&id)),
+            Stream::Trade => drop(continuity.trades.remove(&id)),
+        }
+    }
 }
 
 impl Feed {
@@ -100,6 +148,15 @@ impl Feed {
             Stream::Ticker => 1000,
         };
         format!("{}@{suffix}", id.symbol)
+    }
+
+    fn spec(&self, selector: &str) -> anyhow::Result<TickSpec> {
+        self.instruments
+            .read()
+            .map_err(|_| anyhow::anyhow!("GRVT specs lock poisoned"))?
+            .get(parse::selector_instrument(selector))
+            .copied()
+            .with_context(|| format!("unknown GRVT selector {selector}"))
     }
 
     async fn open(&self) -> anyhow::Result<Socket> {
@@ -114,6 +171,7 @@ impl Feed {
     pub(crate) async fn connect_and_run(
         self,
         mut rx: watch::Receiver<Demand>,
+        mut refresh: mpsc::UnboundedReceiver<Vec<InstrumentId>>,
     ) -> anyhow::Result<impl Future<Output = ()> + Send> {
         let first = self.open().await?;
         Ok(async move {
@@ -127,7 +185,8 @@ impl Feed {
                         Some(s) => s,
                         None => self.open().await?,
                     };
-                    self.serve(connection, &mut rx, &mut continuity).await
+                    self.serve(connection, &mut rx, &mut refresh, &mut continuity)
+                        .await
                 };
                 tokio::select! {
                     () = self.cancel.cancelled() => break,
@@ -135,9 +194,6 @@ impl Feed {
                         Ok(()) => break,
                         Err(error) => log::warn!("GRVT public feed interrupted: {error:#}"),
                     }
-                }
-                for watermark in continuity.trades.values_mut() {
-                    watermark.resubscribed();
                 }
                 if started.elapsed() >= Duration::from_secs(30) {
                     backoff = 1;
@@ -167,7 +223,6 @@ impl Feed {
         wanted: &Wire,
         state: &mut Connection,
         continuity: &mut Continuity,
-        request: &mut u32,
     ) -> anyhow::Result<()> {
         for (method, changes) in [
             ("unsubscribe", active.difference(wanted)),
@@ -178,28 +233,28 @@ impl Feed {
                 by_stream.entry(stream).or_default().push(id);
             }
             for (stream, ids) in by_stream {
+                let request = state.next_request();
                 let selectors: Vec<String> =
                     ids.iter().map(|&id| self.selector(stream, id)).collect();
                 for (selector, &id) in selectors.iter().zip(&ids) {
                     let key = (stream, selector.clone());
                     if method == "subscribe" {
-                        state.pending.insert(key, Instant::now());
+                        state.requested(&key, request, continuity, id);
                     } else {
-                        state.pending.remove(&key);
-                        state.selectors.remove(&key);
-                        if stream == Stream::Trade {
-                            continuity.trades.remove(&id);
-                        }
+                        state.retire(&key, continuity, id);
                     }
                 }
-                *request = request.wrapping_add(1);
-                let frame = if method == "subscribe" {
-                    subscribe(*request, stream, &selectors)
+                let params = if method == "subscribe" {
+                    json!({"stream": stream.wire(), "selectors": selectors,
+                        "use_global_sequence_number": true})
                 } else {
-                    json!({"jsonrpc": "2.0", "method": method, "id": *request,
-                        "params": {"stream": stream.wire(), "selectors": selectors}})
+                    json!({"stream": stream.wire(), "selectors": selectors})
                 };
-                self.send(ws, frame).await?;
+                self.send(
+                    ws,
+                    json!({"jsonrpc": "2.0", "method": method, "id": request, "params": params}),
+                )
+                .await?;
             }
         }
         Ok(())
@@ -211,7 +266,6 @@ impl Feed {
         resync: Resync,
         state: &mut Connection,
         continuity: &mut Continuity,
-        request: &mut u32,
     ) -> anyhow::Result<()> {
         let Resync { key, id, reason } = resync;
         let (stream, selector) = &key;
@@ -225,19 +279,13 @@ impl Feed {
             recent.len()
         );
         log::warn!("GRVT {} {selector}: {reason}; resubscribing", stream.wire());
-        state
-            .selectors
-            .entry(key.clone())
-            .or_default()
-            .resubscribing();
-        if *stream == Stream::Trade {
-            continuity.trades.entry(id).or_default().resubscribed();
-        }
-        state.pending.insert(key.clone(), Instant::now());
-        *request = request.wrapping_add(1);
+        let request = state.next_request();
+        state.requested(&key, request, continuity, id);
         self.send(
             ws,
-            subscribe(*request, *stream, std::slice::from_ref(selector)),
+            json!({"jsonrpc": "2.0", "method": "subscribe", "id": request,
+                "params": {"stream": stream.wire(), "selectors": [selector],
+                    "use_global_sequence_number": true}}),
         )
         .await
     }
@@ -246,6 +294,7 @@ impl Feed {
         &self,
         mut ws: Socket,
         rx: &mut watch::Receiver<Demand>,
+        refresh: &mut mpsc::UnboundedReceiver<Vec<InstrumentId>>,
         continuity: &mut Continuity,
     ) -> anyhow::Result<()> {
         let io_timeout = Duration::from_secs(self.config.io_timeout_secs);
@@ -257,29 +306,34 @@ impl Feed {
         tokio::pin!(deadline);
         let mut awaiting_pong = false;
         let mut ping_id = 0_u64;
-        let mut request = 0_u32;
         let mut state = Connection::default();
         let mut active = Wire::new();
         loop {
             let demand = rx.borrow_and_update().clone();
             let wanted = wire(&demand);
-            self.resubscribe(
-                &mut ws,
-                &active,
-                &wanted,
-                &mut state,
-                continuity,
-                &mut request,
-            )
-            .await?;
+            self.resubscribe(&mut ws, &active, &wanted, &mut state, continuity)
+                .await?;
             active = wanted;
             loop {
+                let mut resyncs = Vec::new();
                 tokio::select! {
                     change = rx.changed() => {
                         if change.is_err() {
                             return Ok(());
                         }
                         break;
+                    }
+                    Some(ids) = refresh.recv() => {
+                        for (stream, selector) in state.selectors.keys() {
+                            let id = self.spec(selector)?.id;
+                            if ids.contains(&id) {
+                                resyncs.push(Resync {
+                                    key: (*stream, selector.clone()),
+                                    id,
+                                    reason: "instrument definition changed".to_owned(),
+                                });
+                            }
+                        }
                     }
                     _ = health.tick() => {
                         if let Some(((stream, selector), _)) = state.pending.iter().find(|(_, since)| since.elapsed() >= io_timeout) {
@@ -303,9 +357,7 @@ impl Feed {
                                         .send(DataEvent::Data(data))
                                         .map_err(|_| anyhow::anyhow!("GRVT data receiver closed"))?;
                                 }
-                                if let Some(resync) = resync {
-                                    self.resync(&mut ws, resync, &mut state, continuity, &mut request).await?;
-                                }
+                                resyncs.extend(resync);
                             }
                             Message::Pong(payload) if payload.as_ref() == ping_id.to_be_bytes() => awaiting_pong = false,
                             Message::Close(frame) => anyhow::bail!("GRVT closed connection: {frame:?}"),
@@ -314,8 +366,55 @@ impl Feed {
                         }
                     }
                 }
+                for resync in resyncs {
+                    self.resync(&mut ws, resync, &mut state, continuity).await?;
+                }
             }
         }
+    }
+
+    fn reply(
+        &self,
+        request: Option<u64>,
+        result: &SubscribeResult<'_>,
+        state: &mut Connection,
+        continuity: &mut Continuity,
+    ) -> anyhow::Result<Option<Resync>> {
+        let stream = Stream::from_wire(result.stream).context("unknown GRVT stream")?;
+        let Some(request) = request else {
+            return Ok(None);
+        };
+        let mut resync = None;
+        for (sub, latest, snapshots) in result.anchors()? {
+            let key = (stream, sub.to_owned());
+            let armed = state
+                .selectors
+                .get_mut(&key)
+                .is_some_and(|selector| selector.acknowledged(request, latest, snapshots));
+            if !armed {
+                continue;
+            }
+            if snapshots == 0 || stream == Stream::Trade {
+                state.pending.remove(&key);
+            }
+            if snapshots == 0 {
+                let id = self.spec(sub)?.id;
+                if stream == Stream::Trade {
+                    continuity
+                        .trades
+                        .entry(id)
+                        .or_default()
+                        .snapshot(None, true);
+                } else {
+                    resync = Some(Resync {
+                        key,
+                        id,
+                        reason: "reply declared no snapshot".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(resync)
     }
 
     fn frame(
@@ -330,18 +429,8 @@ impl Feed {
             log::debug!("GRVT raw: {text}");
         }
         let (stream, selector, sequence, prev, feed) = match parse::frame(text)? {
-            Frame::Subscribed(result) => {
-                let stream = Stream::from_wire(result.stream).context("unknown GRVT stream")?;
-                for (sub, latest, snapshots) in result.anchors()? {
-                    let key = (stream, sub.to_owned());
-                    if state.pending.contains_key(&key) {
-                        if snapshots == 0 || stream == Stream::Trade {
-                            state.pending.remove(&key);
-                        }
-                        state.selectors.entry(key).or_default().acknowledged(latest);
-                    }
-                }
-                return Ok((Vec::new(), None));
+            Frame::Subscribed { request, result } => {
+                return Ok((Vec::new(), self.reply(request, &result, state, continuity)?));
             }
             Frame::Other => return Ok((Vec::new(), None)),
             Frame::Feed {
@@ -358,10 +447,7 @@ impl Feed {
         };
         let step = entry.step(sequence, prev);
         let anchor = entry.anchor();
-        let spec = *self
-            .instruments
-            .get(parse::selector_instrument(selector))
-            .with_context(|| format!("unknown GRVT selector {selector}"))?;
+        let spec = self.spec(selector)?;
         let resync = |reason: String| {
             Ok((
                 Vec::new(),
@@ -372,7 +458,7 @@ impl Feed {
                 }),
             ))
         };
-        match step {
+        let snapshot = match step {
             Step::Skip => {
                 log::debug!("GRVT skipped {} {selector} {sequence}", stream.wire());
                 return Ok((Vec::new(), None));
@@ -382,20 +468,28 @@ impl Feed {
                     "sequence {sequence} with prev {prev} broke the chain"
                 ));
             }
-            Step::Snapshot => {
-                state.pending.remove(&key);
+            Step::Snapshot { complete } => {
+                if complete {
+                    state.pending.remove(&key);
+                }
+                Some(complete)
             }
-            Step::Deliver => {}
-        }
-        let snapshot = step == Step::Snapshot;
-        let sequence = if snapshot {
-            anchor.context("GRVT snapshot before its reply")?
-        } else {
-            sequence
+            Step::Deliver => None,
         };
-        match Self::payload(
-            stream, feed, snapshot, sequence, spec, demand, state, continuity, received,
-        ) {
+        let update = Update {
+            stream,
+            feed,
+            snapshot,
+            sequence: if snapshot.is_some() {
+                anchor.context("GRVT snapshot before its reply")?
+            } else {
+                sequence
+            },
+            spec,
+            received,
+        };
+        let wants = |channel: Channel| demand.contains(&(channel, spec.id));
+        match Self::payload(&update, wants, state, continuity) {
             Ok(data) => Ok((data, None)),
             Err(error) if stream == Stream::Trade => {
                 log::warn!(
@@ -412,65 +506,90 @@ impl Feed {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "one decoder per stream state")]
     fn payload(
-        stream: Stream,
-        feed: &str,
-        snapshot: bool,
-        sequence: u64,
-        spec: TickSpec,
-        demand: &Demand,
+        update: &Update<'_>,
+        wants: impl Fn(Channel) -> bool,
         state: &mut Connection,
         continuity: &mut Continuity,
-        received: UnixNanos,
     ) -> anyhow::Result<Vec<Data>> {
+        let Update {
+            stream,
+            feed,
+            snapshot,
+            sequence,
+            spec,
+            received,
+        } = *update;
         match stream {
             Stream::Trade => {
-                let trade: WireTrade = serde_json::from_str(feed)?;
-                let key = trade.key()?;
                 let watermark = continuity.trades.entry(spec.id).or_default();
-                let fresh = if snapshot {
-                    watermark.snapshot(key)
-                } else {
-                    watermark.live(key)
+                let tick = serde_json::from_str::<WireTrade>(feed)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|trade| Ok((trade.key()?, trade.tick(spec, received)?)));
+                let (key, tick) = match tick {
+                    Ok(valid) => valid,
+                    Err(error) => {
+                        if let Some(complete) = snapshot {
+                            watermark.snapshot(None, complete);
+                        }
+                        return Err(error);
+                    }
                 };
-                if !fresh || !demand.contains(&(Channel::Trades, spec.id)) {
-                    return Ok(Vec::new());
-                }
-                Ok(vec![Data::Trade(trade.tick(spec, received)?)])
+                let fresh = match snapshot {
+                    Some(complete) => watermark.snapshot(Some(key), complete),
+                    None => watermark.live(key),
+                };
+                Ok(if fresh && wants(Channel::Trades) {
+                    vec![Data::Trade(tick)]
+                } else {
+                    Vec::new()
+                })
             }
             Stream::Mini => state.tops.entry(spec.id).or_default().apply(
                 feed,
-                snapshot,
+                snapshot.is_some(),
                 spec,
-                Prices {
-                    quote: demand.contains(&(Channel::Quotes, spec.id)),
-                    mark: demand.contains(&(Channel::Mark, spec.id)),
-                    index: demand.contains(&(Channel::Index, spec.id)),
-                },
+                wants,
                 received,
             ),
             Stream::Ticker => Ok(state
                 .funding
                 .entry(spec.id)
                 .or_default()
-                .apply(feed, snapshot, spec, received)?
-                .filter(|_| demand.contains(&(Channel::Funding, spec.id)))
+                .apply(feed, snapshot.is_some(), spec, received)?
+                .filter(|_| wants(Channel::Funding))
                 .map(Data::FundingRate)
                 .into_iter()
                 .collect()),
             Stream::Book => {
-                let book: WireBook = serde_json::from_str(feed)?;
-                let deltas = if snapshot {
-                    Some(book.snapshot(spec, sequence, received)?)
+                let wire: WireBook = serde_json::from_str(feed)?;
+                let deltas = if snapshot.is_some() {
+                    state
+                        .books
+                        .insert(spec.id, OrderBook::new(spec.id, BookType::L2_MBP));
+                    Some(wire.snapshot(spec, sequence, received)?)
                 } else {
-                    book.update(spec, sequence, received)?
+                    wire.update(spec, sequence, received)?
                 };
-                Ok(deltas
-                    .filter(|_| demand.contains(&(Channel::Depth, spec.id)))
-                    .map(|deltas| Data::BookDeltas(Box::new(deltas)))
-                    .into_iter()
-                    .collect())
+                let Some(deltas) = deltas else {
+                    return Ok(Vec::new());
+                };
+                let book = state
+                    .books
+                    .get_mut(&spec.id)
+                    .context("GRVT book delta without a local book")?;
+                book.apply_deltas(&deltas)?;
+                if let (Some(bid), Some(ask)) = (book.best_bid_price(), book.best_ask_price()) {
+                    anyhow::ensure!(
+                        bid < ask,
+                        "batch would cross the book: bid {bid} >= ask {ask}"
+                    );
+                }
+                Ok(if wants(Channel::Depth) {
+                    vec![Data::BookDeltas(Box::new(deltas))]
+                } else {
+                    Vec::new()
+                })
             }
         }
     }
@@ -480,23 +599,34 @@ impl Feed {
 mod tests {
     use super::*;
     use nautilus_model::enums::BookAction;
-    use tokio::{net::TcpListener, sync::mpsc};
+    use serde_json::Value;
+    use tokio::{net::TcpListener, task::JoinHandle};
     use tokio_tungstenite::accept_async;
 
-    fn spec() -> anyhow::Result<TickSpec> {
+    const BTC: &str = "BTC_USDT_Perp";
+    const ETH: &str = "ETH_USDT_Perp";
+
+    fn spec(symbol: &str) -> anyhow::Result<TickSpec> {
         Ok(TickSpec {
-            id: crate::instrument_id("BTC_USDT_Perp")?,
+            id: crate::instrument_id(symbol)?,
             tick: "0.1".parse().map_err(anyhow::Error::msg)?,
-            lot: "0.001".parse().map_err(anyhow::Error::msg)?,
+            size: "0.000000001".parse().map_err(anyhow::Error::msg)?,
+            min_size: "0.001".parse().map_err(anyhow::Error::msg)?,
             funding_minutes: Some(480),
         })
+    }
+
+    fn specs() -> anyhow::Result<Specs> {
+        Ok(Arc::new(RwLock::new(HashMap::from([
+            (BTC.to_owned(), spec(BTC)?),
+            (ETH.to_owned(), spec(ETH)?),
+        ]))))
     }
 
     fn feed(
         url_ws: String,
         cancel: &CancellationToken,
     ) -> anyhow::Result<(Feed, mpsc::UnboundedReceiver<DataEvent>)> {
-        let spec = spec()?;
         let (tx, events) = mpsc::unbounded_channel();
         Ok((
             Feed {
@@ -507,7 +637,7 @@ mod tests {
                     pong_timeout_secs: 1,
                     ..Default::default()
                 },
-                instruments: HashMap::from([("BTC_USDT_Perp".to_owned(), spec)]),
+                instruments: specs()?,
                 sender: EventSender::from(tx),
                 cancel: cancel.clone(),
             },
@@ -515,121 +645,213 @@ mod tests {
         ))
     }
 
-    fn ack(stream: &str, selector: &str, latest: u64, snapshots: u64) -> Message {
+    struct Server(WebSocketStream<TcpStream>);
+
+    impl Server {
+        async fn accept(listener: &TcpListener) -> anyhow::Result<Self> {
+            let (tcp, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
+            Ok(Self(accept_async(tcp).await?))
+        }
+
+        async fn request(&mut self) -> anyhow::Result<Value> {
+            loop {
+                let message = timeout(Duration::from_secs(5), self.0.next())
+                    .await?
+                    .context("missing request")??;
+                if message.is_text() {
+                    return Ok(serde_json::from_str(message.to_text()?)?);
+                }
+            }
+        }
+
+        async fn ack(
+            &mut self,
+            request: &Value,
+            latest: u64,
+            snapshots: u64,
+        ) -> anyhow::Result<()> {
+            let params = request.get("params").context("params")?;
+            let subs = params
+                .get("selectors")
+                .and_then(Value::as_array)
+                .context("selectors")?;
+            let reply = json!({"jsonrpc":"2.0","method":"subscribe","id":request.get("id"),
+                "result":{"stream":params.get("stream"),"subs":subs,"unsubs":[],
+                "num_snapshots":vec![snapshots; subs.len()],
+                "first_sequence_number":vec!["0"; subs.len()],
+                "latest_sequence_number":vec![latest.to_string(); subs.len()]}});
+            self.send(Message::text(reply.to_string())).await
+        }
+
+        async fn send(&mut self, message: Message) -> anyhow::Result<()> {
+            Ok(self.0.send(message).await?)
+        }
+
+        fn drain(mut self) -> JoinHandle<()> {
+            tokio::spawn(async move {
+                while let Some(Ok(message)) = self.0.next().await {
+                    if message.is_close() {
+                        break;
+                    }
+                }
+            })
+        }
+    }
+
+    struct Client {
+        events: mpsc::UnboundedReceiver<DataEvent>,
+        demand: watch::Sender<Demand>,
+        refresh: mpsc::UnboundedSender<Vec<InstrumentId>>,
+        cancel: CancellationToken,
+        task: JoinHandle<()>,
+    }
+
+    impl Client {
+        async fn start(channels: &[(Channel, &str)]) -> anyhow::Result<(TcpListener, Self)> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let cancel = CancellationToken::new();
+            let (feed, events) = feed(format!("ws://{}", listener.local_addr()?), &cancel)?;
+            let demand = channels
+                .iter()
+                .map(|&(channel, symbol)| Ok((channel, crate::instrument_id(symbol)?)))
+                .collect::<anyhow::Result<Demand>>()?;
+            let (demand, rx) = watch::channel(demand);
+            let (refresh, refreshed) = mpsc::unbounded_channel();
+            let task = tokio::spawn(async move {
+                if let Ok(run) = feed.connect_and_run(rx, refreshed).await {
+                    run.await;
+                }
+            });
+            Ok((
+                listener,
+                Self {
+                    events,
+                    demand,
+                    refresh,
+                    cancel,
+                    task,
+                },
+            ))
+        }
+
+        async fn next(&mut self) -> anyhow::Result<Data> {
+            match timeout(Duration::from_secs(5), self.events.recv()).await? {
+                Some(DataEvent::Data(data)) => Ok(data),
+                other => anyhow::bail!("unexpected event {other:?}"),
+            }
+        }
+
+        async fn book(&mut self) -> anyhow::Result<(InstrumentId, BookAction, u64)> {
+            let Data::BookDeltas(batch) = self.next().await? else {
+                anyhow::bail!("expected a book batch")
+            };
+            let first = batch.deltas.first().context("empty batch")?;
+            Ok((batch.instrument_id, first.action, batch.sequence))
+        }
+
+        async fn trades(&mut self, count: usize) -> anyhow::Result<Vec<String>> {
+            let mut ids = Vec::new();
+            for _ in 0..count {
+                let Data::Trade(tick) = self.next().await? else {
+                    anyhow::bail!("expected a trade")
+                };
+                ids.push(tick.trade_id.to_string());
+            }
+            Ok(ids)
+        }
+
+        async fn quiet(&mut self) -> bool {
+            timeout(Duration::from_millis(300), self.events.recv())
+                .await
+                .is_err()
+        }
+
+        async fn stop(self) -> anyhow::Result<()> {
+            self.cancel.cancel();
+            Ok(self.task.await?)
+        }
+    }
+
+    fn levels(side: &[(&str, &str)]) -> Vec<Value> {
+        side.iter()
+            .map(|(price, size)| json!({"price":price,"size":size,"num_orders":1}))
+            .collect()
+    }
+
+    fn book_for(
+        symbol: &str,
+        sequence: u64,
+        prev: u64,
+        bids: &[(&str, &str)],
+        asks: &[(&str, &str)],
+    ) -> Message {
         Message::text(
-            json!({"jsonrpc":"2.0","result":{"stream":stream,"subs":[selector],"unsubs":[],
-                "num_snapshots":[snapshots],"first_sequence_number":["0"],
-                "latest_sequence_number":[latest.to_string()]},"id":1,"method":"subscribe"})
+            json!({"stream":"v1.book.d","selector":format!("{symbol}@100"),
+                "sequence_number":sequence.to_string(),"prev_sequence_number":prev.to_string(),
+                "feed":{"event_time":"1795983074100000477","instrument":symbol,
+                "bids":levels(bids),"asks":levels(asks)}})
             .to_string(),
         )
     }
 
     fn book(sequence: u64, prev: u64, bids: &[(&str, &str)], asks: &[(&str, &str)]) -> Message {
-        let levels = |side: &[(&str, &str)]| {
-            side.iter()
-                .map(|(price, size)| json!({"price":price,"size":size,"num_orders":1}))
-                .collect::<Vec<_>>()
-        };
+        book_for(BTC, sequence, prev, bids, asks)
+    }
+
+    fn trade_as(instrument: &str, sequence: u64, prev: u64, id: &str) -> Message {
         Message::text(
-            json!({"stream":"v1.book.d","selector":"BTC_USDT_Perp@100","sequence_number":sequence.to_string(),
-                "feed":{"event_time":"1795983074100000477","instrument":"BTC_USDT_Perp",
-                "bids":levels(bids),"asks":levels(asks)},
-                "prev_sequence_number":prev.to_string()})
+            json!({"stream":"v1.trade","selector":format!("{BTC}@500"),
+                "sequence_number":sequence.to_string(),"prev_sequence_number":prev.to_string(),
+                "feed":{"event_time":"1795980218389400501","instrument":instrument,
+                "is_taker_buyer":true,"size":"0.000552948","price":"60383.0","trade_id":id}})
             .to_string(),
         )
     }
 
     fn trade(sequence: u64, prev: u64, id: &str) -> Message {
+        trade_as(BTC, sequence, prev, id)
+    }
+
+    fn mini_snapshot() -> Message {
         Message::text(
-            json!({"stream":"v1.trade","selector":"BTC_USDT_Perp@500","sequence_number":sequence.to_string(),
-                "feed":{"event_time":"1795980218389400501","instrument":"BTC_USDT_Perp","is_taker_buyer":true,
-                "size":"0.002","price":"60383.0","mark_price":"60383.531548031","index_price":"60413.762871444",
-                "interest_rate":"0.0","forward_price":"0.0","trade_id":id,"venue":"ORDERBOOK","is_rpi":false},
-                "prev_sequence_number":prev.to_string()})
+            json!({"stream":"v1.mini.d","selector":format!("{BTC}@0"),"sequence_number":"0",
+                "prev_sequence_number":"0","feed":{"event_time":"1795980218389400501",
+                "instrument":BTC,"mark_price":"60383.531548031"}})
             .to_string(),
         )
     }
 
-    async fn subscribed(
-        socket: &mut WebSocketStream<TcpStream>,
-    ) -> anyhow::Result<serde_json::Value> {
-        loop {
-            let request = socket.next().await.context("missing subscribe")??;
-            if request.is_text() {
-                return Ok(serde_json::from_str(request.to_text()?)?);
-            }
-        }
-    }
-
-    async fn drain(mut socket: WebSocketStream<TcpStream>) {
-        while let Some(Ok(message)) = socket.next().await {
-            if message.is_close() {
-                break;
-            }
-        }
-    }
-
-    async fn books(
-        events: &mut mpsc::UnboundedReceiver<DataEvent>,
-        count: usize,
-    ) -> anyhow::Result<Vec<(BookAction, u64)>> {
-        let mut seen = Vec::new();
-        for _ in 0..count {
-            let event = timeout(Duration::from_secs(5), events.recv())
-                .await?
-                .context("missing book")?;
-            let DataEvent::Data(Data::BookDeltas(batch)) = event else {
-                anyhow::bail!("unexpected event")
-            };
-            let first = batch.deltas.first().context("empty batch")?;
-            seen.push((first.action, batch.sequence));
-        }
-        Ok(seen)
-    }
-
     #[tokio::test]
     async fn gap_resubscribes_one_selector_and_book_restarts_from_clear() -> anyhow::Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url_ws = format!("ws://{}", listener.local_addr()?);
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await?;
-            let mut socket = accept_async(tcp).await?;
-            let expected = json!({"stream":"v1.book.d","selectors":["BTC_USDT_Perp@100"],
-                "use_global_sequence_number":true});
-            assert_eq!(
-                subscribed(&mut socket).await?.get("params"),
-                Some(&expected)
-            );
-            socket
-                .send(ack("v1.book.d", "BTC_USDT_Perp@100", 10, 1))
-                .await?;
-            socket
-                .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "2.0")]))
-                .await?;
-            socket.send(book(11, 10, &[("100.0", "0.0")], &[])).await?;
-            socket.send(book(11, 10, &[("100.0", "0.0")], &[])).await?;
-            socket.send(book(13, 12, &[], &[("100.2", "1.5")])).await?;
-            assert_eq!(
-                subscribed(&mut socket).await?.get("params"),
-                Some(&expected)
-            );
-            socket.send(book(14, 13, &[], &[("100.3", "1.5")])).await?;
-            socket
-                .send(ack("v1.book.d", "BTC_USDT_Perp@100", 20, 1))
-                .await?;
-            socket
-                .send(book(0, 0, &[("99.9", "1.0")], &[("100.1", "2.0")]))
-                .await?;
-            socket.send(book(21, 18, &[("100.0", "0.5")], &[])).await?;
-            drain(socket).await;
-            anyhow::Ok(listener)
-        });
-        let cancel = CancellationToken::new();
-        let (feed, mut events) = feed(url_ws, &cancel)?;
-        let (_demand, rx) = watch::channel(Demand::from([(Channel::Depth, spec()?.id)]));
-        let task = tokio::spawn(feed.connect_and_run(rx).await?);
+        let (listener, mut client) = Client::start(&[(Channel::Depth, BTC)]).await?;
+        let mut server = Server::accept(&listener).await?;
+        let first = server.request().await?;
+        let params = json!({"stream":"v1.book.d","selectors":["BTC_USDT_Perp@100"],
+            "use_global_sequence_number":true});
+        assert_eq!(first.get("params"), Some(&params));
+        server.ack(&first, 10, 1).await?;
+        server
+            .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "2.0")]))
+            .await?;
+        server.send(book(11, 10, &[("100.0", "0.0")], &[])).await?;
+        server.send(book(11, 10, &[("100.0", "0.0")], &[])).await?;
+        server.send(book(13, 12, &[], &[("100.2", "1.5")])).await?;
+        let second = server.request().await?;
+        assert_eq!(second.get("params"), Some(&params));
+        assert_ne!(second.get("id"), first.get("id"));
+        server.send(book(14, 13, &[], &[("100.3", "1.5")])).await?;
+        server.ack(&second, 20, 1).await?;
+        server
+            .send(book(0, 0, &[("99.9", "1.0")], &[("100.1", "2.0")]))
+            .await?;
+        server.send(book(21, 18, &[("100.0", "0.5")], &[])).await?;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let (_, action, sequence) = client.book().await?;
+            seen.push((action, sequence));
+        }
         assert_eq!(
-            books(&mut events, 4).await?,
+            seen,
             [
                 (BookAction::Clear, 10),
                 (BookAction::Delete, 11),
@@ -637,153 +859,232 @@ mod tests {
                 (BookAction::Update, 21),
             ]
         );
-        cancel.cancel();
-        task.await?;
-        let listener = server.await??;
         assert!(
             timeout(Duration::from_millis(100), listener.accept())
                 .await
                 .is_err(),
             "the socket must stay up"
         );
-        Ok(())
+        client.stop().await
+    }
+
+    #[tokio::test]
+    async fn crossing_delta_is_withheld_and_resubscribes() -> anyhow::Result<()> {
+        let (listener, mut client) = Client::start(&[(Channel::Depth, BTC)]).await?;
+        let mut server = Server::accept(&listener).await?;
+        let first = server.request().await?;
+        server.ack(&first, 10, 1).await?;
+        server
+            .send(book(0, 0, &[("100.0", "1.0")], &[("101.0", "1.0")]))
+            .await?;
+        server.send(book(11, 10, &[("102.0", "1.0")], &[])).await?;
+        let second = server.request().await?;
+        server.ack(&second, 20, 1).await?;
+        server
+            .send(book(0, 0, &[("100.0", "1.0")], &[("101.0", "1.0")]))
+            .await?;
+        assert_eq!(client.book().await?.1, BookAction::Clear);
+        let (_, action, sequence) = client.book().await?;
+        assert_eq!(
+            (action, sequence),
+            (BookAction::Clear, 20),
+            "crossed batch published"
+        );
+        client.stop().await
+    }
+
+    #[tokio::test]
+    async fn retired_subscribe_reply_and_snapshot_are_ignored() -> anyhow::Result<()> {
+        let (listener, mut client) = Client::start(&[(Channel::Depth, BTC)]).await?;
+        let mut server = Server::accept(&listener).await?;
+        let retired = server.request().await?;
+        client.demand.send(Demand::new())?;
+        let unsubscribe = server.request().await?;
+        assert_eq!(
+            unsubscribe.get("method").and_then(Value::as_str),
+            Some("unsubscribe")
+        );
+        client
+            .demand
+            .send(Demand::from([(Channel::Depth, spec(BTC)?.id)]))?;
+        let current = server.request().await?;
+        server.ack(&retired, 5, 1).await?;
+        server
+            .send(book(0, 0, &[("90.0", "1.0")], &[("90.1", "1.0")]))
+            .await?;
+        server.ack(&current, 9, 1).await?;
+        server
+            .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "1.0")]))
+            .await?;
+        assert_eq!(client.book().await?, (spec(BTC)?.id, BookAction::Clear, 9));
+        assert!(client.quiet().await);
+        client.stop().await
+    }
+
+    #[tokio::test]
+    async fn changed_definition_resubscribes_only_that_instrument() -> anyhow::Result<()> {
+        let (listener, mut client) =
+            Client::start(&[(Channel::Depth, BTC), (Channel::Depth, ETH)]).await?;
+        let mut server = Server::accept(&listener).await?;
+        let first = server.request().await?;
+        server.ack(&first, 10, 1).await?;
+        server
+            .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "1.0")]))
+            .await?;
+        server
+            .send(book_for(ETH, 0, 0, &[("10.0", "1.0")], &[("10.1", "1.0")]))
+            .await?;
+        client.book().await?;
+        client.book().await?;
+        client.refresh.send(vec![spec(BTC)?.id])?;
+        let second = server.request().await?;
+        assert_eq!(
+            second.pointer("/params/selectors"),
+            Some(&json!(["BTC_USDT_Perp@100"]))
+        );
+        server.ack(&second, 30, 1).await?;
+        server
+            .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "1.0")]))
+            .await?;
+        server
+            .send(book_for(ETH, 31, 10, &[("10.0", "2.0")], &[]))
+            .await?;
+        assert_eq!(client.book().await?, (spec(BTC)?.id, BookAction::Clear, 30));
+        assert_eq!(
+            client.book().await?,
+            (spec(ETH)?.id, BookAction::Update, 31)
+        );
+        client.stop().await
     }
 
     #[tokio::test]
     async fn repeated_gaps_on_one_selector_reconnect() -> anyhow::Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url_ws = format!("ws://{}", listener.local_addr()?);
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await?;
-            let mut socket = accept_async(tcp).await?;
-            let mut requests = 0;
-            while subscribed(&mut socket).await.is_ok() {
-                requests += 1;
-                socket
-                    .send(ack("v1.book.d", "BTC_USDT_Perp@100", 10, 1))
-                    .await?;
-                socket
-                    .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "2.0")]))
-                    .await?;
-                socket.send(book(13, 12, &[], &[])).await?;
-            }
-            let (tcp, _) = listener.accept().await?;
-            accept_async(tcp).await?;
-            anyhow::Ok(requests)
-        });
-        let cancel = CancellationToken::new();
-        let (feed, _events) = feed(url_ws, &cancel)?;
-        let (_demand, rx) = watch::channel(Demand::from([(Channel::Depth, spec()?.id)]));
-        let task = tokio::spawn(feed.connect_and_run(rx).await?);
-        let requests = timeout(Duration::from_secs(5), server).await???;
-        assert_eq!(requests, MAX_RESYNCS + 1);
-        cancel.cancel();
-        task.await?;
-        Ok(())
+        let (listener, client) = Client::start(&[(Channel::Depth, BTC)]).await?;
+        let mut server = Server::accept(&listener).await?;
+        for _ in 0..=MAX_RESYNCS {
+            let request = server.request().await?;
+            server.ack(&request, 10, 1).await?;
+            server
+                .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "2.0")]))
+                .await?;
+            server.send(book(13, 12, &[], &[])).await?;
+        }
+        let _closing = server.drain();
+        Server::accept(&listener).await?;
+        client.stop().await
     }
 
     #[tokio::test]
     async fn reconnect_and_resubscribe_snapshots_recover_missed_trades_once() -> anyhow::Result<()>
     {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url_ws = format!("ws://{}", listener.local_addr()?);
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await?;
-            let mut socket = accept_async(tcp).await?;
-            subscribed(&mut socket).await?;
-            socket
-                .send(ack("v1.trade", "BTC_USDT_Perp@500", 2, 2))
-                .await?;
-            socket.send(trade(0, 0, "1-1")).await?;
-            socket.send(trade(0, 0, "2-1")).await?;
-            socket.send(trade(3, 2, "3-1")).await?;
-            socket.close(None).await?;
-            let (tcp, _) = listener.accept().await?;
-            let mut socket = accept_async(tcp).await?;
-            subscribed(&mut socket).await?;
-            socket
-                .send(ack("v1.trade", "BTC_USDT_Perp@500", 8, 4))
-                .await?;
-            for id in ["2-1", "3-1", "4-1", "4-2"] {
-                socket.send(trade(0, 0, id)).await?;
-            }
-            socket.send(trade(9, 8, "4-2")).await?;
-            socket.send(trade(10, 9, "5-1")).await?;
-            socket.send(trade(12, 11, "6-2")).await?;
-            subscribed(&mut socket).await?;
-            socket
-                .send(ack("v1.trade", "BTC_USDT_Perp@500", 12, 3))
-                .await?;
-            for id in ["5-1", "6-1", "6-2"] {
-                socket.send(trade(0, 0, id)).await?;
-            }
-            drain(socket).await;
-            anyhow::Ok(())
-        });
-        let cancel = CancellationToken::new();
-        let (feed, mut events) = feed(url_ws, &cancel)?;
-        let (_demand, rx) = watch::channel(Demand::from([(Channel::Trades, spec()?.id)]));
-        let task = tokio::spawn(feed.connect_and_run(rx).await?);
-        let mut ids = Vec::new();
-        for _ in 0..6 {
-            let Some(DataEvent::Data(Data::Trade(tick))) =
-                timeout(Duration::from_secs(5), events.recv()).await?
-            else {
-                anyhow::bail!("missing trade");
-            };
-            ids.push(tick.trade_id.to_string());
+        let (listener, mut client) = Client::start(&[(Channel::Trades, BTC)]).await?;
+        let mut server = Server::accept(&listener).await?;
+        let request = server.request().await?;
+        server.ack(&request, 2, 2).await?;
+        server.send(trade(0, 0, "1-1")).await?;
+        server.send(trade(0, 0, "2-1")).await?;
+        server.send(trade(3, 2, "3-1")).await?;
+        server.0.close(None).await?;
+        let mut server = Server::accept(&listener).await?;
+        let request = server.request().await?;
+        server.ack(&request, 8, 4).await?;
+        for id in ["2-1", "3-1", "4-1", "4-2"] {
+            server.send(trade(0, 0, id)).await?;
         }
-        assert_eq!(ids, ["3-1", "4-1", "4-2", "5-1", "6-1", "6-2"]);
-        assert!(
-            timeout(Duration::from_millis(300), events.recv())
-                .await
-                .is_err()
+        server.send(trade(9, 8, "4-2")).await?;
+        server.send(trade(10, 9, "5-1")).await?;
+        server.send(trade(12, 11, "6-2")).await?;
+        let request = server.request().await?;
+        server.ack(&request, 12, 3).await?;
+        for id in ["5-1", "6-1", "6-2"] {
+            server.send(trade(0, 0, id)).await?;
+        }
+        assert_eq!(
+            client.trades(6).await?,
+            ["3-1", "4-1", "4-2", "5-1", "6-1", "6-2"]
         );
-        cancel.cancel();
-        task.await?;
-        server.abort();
-        Ok(())
+        assert!(client.quiet().await);
+        client.stop().await
+    }
+
+    #[tokio::test]
+    async fn interrupted_first_snapshot_never_publishes_history() -> anyhow::Result<()> {
+        let (listener, mut client) = Client::start(&[(Channel::Trades, BTC)]).await?;
+        let mut server = Server::accept(&listener).await?;
+        let request = server.request().await?;
+        server.ack(&request, 5, 4).await?;
+        server.send(trade(0, 0, "1-1")).await?;
+        server.send(trade(0, 0, "2-1")).await?;
+        server.0.close(None).await?;
+        let mut server = Server::accept(&listener).await?;
+        let request = server.request().await?;
+        server.ack(&request, 9, 4).await?;
+        for id in ["2-1", "3-1", "4-1", "5-1"] {
+            server.send(trade(0, 0, id)).await?;
+        }
+        server.send(trade(10, 9, "6-1")).await?;
+        assert_eq!(client.trades(1).await?, ["6-1"]);
+        assert!(client.quiet().await);
+        client.stop().await
+    }
+
+    #[tokio::test]
+    async fn zero_declared_snapshots_accept_the_first_live_trade() -> anyhow::Result<()> {
+        let (listener, mut client) = Client::start(&[(Channel::Trades, BTC)]).await?;
+        let mut server = Server::accept(&listener).await?;
+        let request = server.request().await?;
+        server.ack(&request, 7, 0).await?;
+        server.send(trade(8, 7, "1-1")).await?;
+        server.send(trade(9, 8, "2-1")).await?;
+        assert_eq!(client.trades(2).await?, ["1-1", "2-1"]);
+        assert!(
+            timeout(Duration::from_millis(300), server.request())
+                .await
+                .is_err(),
+            "no resubscribe expected"
+        );
+        client.stop().await
+    }
+
+    #[tokio::test]
+    async fn rejected_trade_does_not_move_the_watermark() -> anyhow::Result<()> {
+        let (listener, mut client) = Client::start(&[(Channel::Trades, BTC)]).await?;
+        let mut server = Server::accept(&listener).await?;
+        let request = server.request().await?;
+        server.ack(&request, 1, 1).await?;
+        server.send(trade(0, 0, "1-1")).await?;
+        server.send(trade_as(ETH, 2, 1, "9-1")).await?;
+        server.send(trade(3, 2, "2-1")).await?;
+        assert_eq!(client.trades(1).await?, ["2-1"]);
+        client.stop().await
     }
 
     async fn served(case: &'static str, channel: Channel) -> anyhow::Result<Option<anyhow::Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url_ws = format!("ws://{}", listener.local_addr()?);
+        let cancel = CancellationToken::new();
+        let (feed, _events) = feed(format!("ws://{}", listener.local_addr()?), &cancel)?;
         let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await?;
-            let mut socket = accept_async(tcp).await?;
-            subscribed(&mut socket).await?;
+            let mut server = Server::accept(&listener).await?;
+            let request = server.request().await?;
             match case {
                 "no reply" => {}
-                "no mini snapshot" => {
-                    socket
-                        .send(ack("v1.mini.d", "BTC_USDT_Perp@0", 1, 1))
-                        .await?;
-                }
-                "slow trade snapshot" => {
-                    socket
-                        .send(ack("v1.trade", "BTC_USDT_Perp@500", 1, 500))
-                        .await?;
-                }
+                "no mini snapshot" => server.ack(&request, 1, 1).await?,
+                "slow trade snapshot" => server.ack(&request, 1, 500).await?,
                 _ => {
-                    socket
-                        .send(ack("v1.mini.d", "BTC_USDT_Perp@0", 1, 0))
-                        .await?;
-                    loop {
-                        socket.send(Message::text("{}")).await?;
-                        sleep(Duration::from_millis(200)).await;
-                    }
+                    server.ack(&request, 1, 1).await?;
+                    server.send(mini_snapshot()).await?;
+                    sleep(Duration::from_secs(10)).await;
                 }
             }
-            drain(socket).await;
+            server.drain().await?;
             anyhow::Ok(())
         });
-        let cancel = CancellationToken::new();
-        let (feed, _events) = feed(url_ws, &cancel)?;
-        let (_demand, mut rx) = watch::channel(Demand::from([(channel, spec()?.id)]));
+        let (_demand, mut rx) = watch::channel(Demand::from([(channel, spec(BTC)?.id)]));
+        let (_refresh, mut refreshed) = mpsc::unbounded_channel();
         let socket = feed.open().await?;
         let result = timeout(
             Duration::from_secs(4),
-            feed.serve(socket, &mut rx, &mut Continuity::default()),
+            feed.serve(socket, &mut rx, &mut refreshed, &mut Continuity::default()),
         )
         .await;
         server.abort();

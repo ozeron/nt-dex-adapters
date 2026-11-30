@@ -1,23 +1,28 @@
 //! Pure GRVT stream continuity rules.
 //!
 //! - `Selector`: one per `stream`/`selector` subscription, numbered with
-//!   `use_global_sequence_number`. The reply's `latest_sequence_number` anchors the snapshot
-//!   (sequence 0). The first delta's `prev_sequence_number` must be at or below that anchor, and
-//!   every later `prev` must equal the last accepted sequence. A sequence at or below the last one
-//!   is a duplicate. Anything else is a gap, and the caller resubscribes that selector only.
-//!   Frames that arrive between a resubscribe request and its reply belong to the old
-//!   subscription and are skipped.
+//!   `use_global_sequence_number`. Only the reply to the latest subscribe request (matched by
+//!   JSON-RPC id) arms it; replies and frames of a retired request are skipped. The reply's
+//!   `latest_sequence_number` anchors the snapshot and `num_snapshots` declares how many sequence-0
+//!   frames follow (zero completes the snapshot at once). The first delta's
+//!   `prev_sequence_number` must be at or below the anchor, and every later `prev` must equal the
+//!   last accepted sequence. A sequence at or below the last one is a duplicate. A delta before the
+//!   declared snapshot is complete, an extra snapshot frame or a broken chain is a gap, and the
+//!   caller resubscribes that selector only.
 //! - Global numbers are exchange event numbers, so a snapshot anchor and its deltas order one
 //!   instrument across resubscriptions and reconnects without an offset.
-//! - `TradeWatermark`: trade ids rise monotonically (`execution-fill`). The first subscription
-//!   seeds the watermark from the historical snapshot without publishing it; a resubscription
-//!   publishes snapshot trades above the watermark, filling the outage.
+//! - `TradeWatermark`: trade ids rise monotonically (`execution-fill`). The first subscription's
+//!   complete snapshot establishes the watermark without publishing anything. Each later
+//!   subscription's snapshot publishes trades above it, which fills an outage. A snapshot cut off
+//!   before it completes does not establish the watermark; the next complete one seeds it instead,
+//!   so pre-subscription history is never published. The caller only offers trades that passed
+//!   validation, so a rejected payload never moves the watermark.
 
 use crate::parse::TradeKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    Snapshot,
+    Snapshot { complete: bool },
     Deliver,
     Skip,
     Gap,
@@ -25,21 +30,27 @@ pub(crate) enum Step {
 
 #[derive(Debug, Default)]
 pub(crate) struct Selector {
+    request: Option<u64>,
     latest: Option<u64>,
     last: Option<u64>,
-    snapshot: bool,
+    snapshots_left: u64,
 }
 
 impl Selector {
-    pub(crate) fn acknowledged(&mut self, latest: u64) {
+    pub(crate) fn requested(&mut self, request: u64) {
         *self = Self {
-            latest: Some(latest),
+            request: Some(request),
             ..Self::default()
         };
     }
 
-    pub(crate) fn resubscribing(&mut self) {
-        *self = Self::default();
+    pub(crate) fn acknowledged(&mut self, request: u64, latest: u64, snapshots: u64) -> bool {
+        if self.request != Some(request) || self.latest.is_some() {
+            return false;
+        }
+        self.latest = Some(latest);
+        self.snapshots_left = snapshots;
+        true
     }
 
     pub(crate) fn anchor(&self) -> Option<u64> {
@@ -51,21 +62,23 @@ impl Selector {
             return Step::Skip;
         };
         if sequence == 0 {
-            if self.last.is_some() {
+            let Some(left) = self.snapshots_left.checked_sub(1) else {
                 return Step::Gap;
-            }
-            self.snapshot = true;
-            return Step::Snapshot;
+            };
+            self.snapshots_left = left;
+            return Step::Snapshot {
+                complete: left == 0,
+            };
         }
-        let last = self.last.unwrap_or(latest);
-        if sequence <= last {
+        let floor = self.last.unwrap_or(latest);
+        if sequence <= floor {
             return Step::Skip;
         }
         let chained = match self.last {
             None => prev <= latest,
             Some(last) => prev == last,
         };
-        if !self.snapshot || !chained {
+        if self.snapshots_left > 0 || !chained {
             return Step::Gap;
         }
         self.last = Some(sequence);
@@ -76,21 +89,34 @@ impl Selector {
 #[derive(Debug, Default)]
 pub(crate) struct TradeWatermark {
     last: Option<TradeKey>,
-    recovering: bool,
+    established: bool,
+    seed: Option<TradeKey>,
 }
 
 impl TradeWatermark {
-    pub(crate) fn resubscribed(&mut self) {
-        self.recovering = true;
+    pub(crate) fn subscribed(&mut self) {
+        self.seed = None;
     }
 
-    pub(crate) fn snapshot(&mut self, key: TradeKey) -> bool {
-        let publish = self.recovering && self.last.is_none_or(|last| key > last);
-        self.raise(key);
+    pub(crate) fn snapshot(&mut self, key: Option<TradeKey>, complete: bool) -> bool {
+        let mut publish = false;
+        if let Some(key) = key {
+            if self.established {
+                publish = self.last.is_none_or(|last| key > last);
+                self.raise(key);
+            } else {
+                self.seed = Some(self.seed.map_or(key, |seed| seed.max(key)));
+            }
+        }
+        if complete && !self.established {
+            self.established = true;
+            self.last = self.seed.take();
+        }
         publish
     }
 
     pub(crate) fn live(&mut self, key: TradeKey) -> bool {
+        self.snapshot(None, true);
         let publish = self.last.is_none_or(|last| key > last);
         self.raise(key);
         publish
@@ -108,8 +134,15 @@ mod tests {
     #[test]
     fn selector_follows_the_prev_chain_and_skips_stale_frames() {
         let mut selector = Selector::default();
+        assert_eq!(selector.step(500, 400), Step::Skip, "before any request");
+        selector.requested(1);
+        assert!(
+            !selector.acknowledged(2, 1_000, 1),
+            "reply to another request"
+        );
         assert_eq!(selector.step(500, 400), Step::Skip, "before the reply");
-        selector.acknowledged(1_000);
+        assert!(selector.acknowledged(1, 1_000, 1));
+        assert!(!selector.acknowledged(1, 2_000, 1), "repeated reply");
         assert_eq!(selector.anchor(), Some(1_000));
         assert_eq!(selector.step(990, 980), Step::Skip, "old subscription");
         assert_eq!(
@@ -117,8 +150,13 @@ mod tests {
             Step::Gap,
             "delta before snapshot"
         );
-        selector.acknowledged(1_000);
-        assert_eq!(selector.step(0, 0), Step::Snapshot);
+        selector.requested(2);
+        assert!(selector.acknowledged(2, 1_000, 1));
+        assert_eq!(selector.step(0, 0), Step::Snapshot { complete: true });
+        assert_eq!(selector.step(0, 0), Step::Gap, "undeclared snapshot");
+        selector.requested(3);
+        assert!(selector.acknowledged(3, 1_000, 1));
+        assert_eq!(selector.step(0, 0), Step::Snapshot { complete: true });
         assert_eq!(
             selector.step(1_100, 950),
             Step::Deliver,
@@ -128,31 +166,78 @@ mod tests {
         assert_eq!(selector.step(1_200, 1_100), Step::Skip);
         assert_eq!(selector.step(1_150, 1_100), Step::Skip);
         assert_eq!(selector.step(1_400, 1_300), Step::Gap);
-        selector.acknowledged(2_000);
-        assert_eq!(selector.step(0, 0), Step::Snapshot);
+        selector.requested(4);
+        assert!(selector.acknowledged(4, 2_000, 1));
+        assert_eq!(selector.step(0, 0), Step::Snapshot { complete: true });
         assert_eq!(
             selector.step(2_100, 2_050),
             Step::Gap,
             "first prev above anchor"
         );
-        selector.resubscribing();
-        assert_eq!(selector.step(2_200, 2_100), Step::Skip);
     }
 
     #[test]
-    fn first_snapshot_seeds_and_reconnect_snapshot_recovers() {
+    fn selector_waits_for_every_declared_snapshot_and_accepts_none() {
+        let mut selector = Selector::default();
+        selector.requested(1);
+        assert!(selector.acknowledged(1, 50, 2));
+        assert_eq!(selector.step(0, 0), Step::Snapshot { complete: false });
+        assert_eq!(
+            selector.step(60, 50),
+            Step::Gap,
+            "delta before the second snapshot"
+        );
+        selector.requested(2);
+        assert!(selector.acknowledged(2, 50, 2));
+        assert_eq!(selector.step(0, 0), Step::Snapshot { complete: false });
+        assert_eq!(selector.step(0, 0), Step::Snapshot { complete: true });
+        assert_eq!(selector.step(60, 50), Step::Deliver);
+        selector.requested(3);
+        assert!(selector.acknowledged(3, 70, 0));
+        assert_eq!(selector.step(80, 70), Step::Deliver, "no snapshot declared");
+    }
+
+    #[test]
+    fn complete_first_snapshot_seeds_and_later_snapshots_recover() {
         let mut trades = TradeWatermark::default();
-        assert!(!trades.snapshot((10, 1)));
-        assert!(!trades.snapshot((11, 1)));
+        trades.subscribed();
+        assert!(!trades.snapshot(Some((10, 1)), false));
+        assert!(!trades.snapshot(Some((11, 1)), true));
         assert!(trades.live((12, 1)));
         assert!(!trades.live((12, 1)));
-        trades.resubscribed();
-        assert!(!trades.snapshot((11, 1)));
-        assert!(!trades.snapshot((12, 1)));
-        assert!(trades.snapshot((12, 2)));
-        assert!(trades.snapshot((13, 1)));
+        trades.subscribed();
+        assert!(!trades.snapshot(Some((11, 1)), false));
+        assert!(!trades.snapshot(Some((12, 1)), false));
+        assert!(trades.snapshot(Some((12, 2)), false));
+        assert!(trades.snapshot(Some((13, 1)), true));
         assert!(!trades.live((13, 1)));
         assert!(trades.live((14, 1)));
+    }
+
+    #[test]
+    fn interrupted_first_snapshot_reseeds_instead_of_publishing() {
+        let mut trades = TradeWatermark::default();
+        trades.subscribed();
+        assert!(!trades.snapshot(Some((5, 1)), false));
+        trades.subscribed();
+        assert!(!trades.snapshot(Some((6, 1)), false));
+        assert!(!trades.snapshot(Some((8, 1)), true));
+        assert!(!trades.live((8, 1)));
+        assert!(trades.live((9, 1)));
+    }
+
+    #[test]
+    fn empty_or_rejected_snapshot_frames_still_complete_the_seed() {
+        let mut empty = TradeWatermark::default();
+        empty.subscribed();
+        assert!(!empty.snapshot(None, true));
+        assert!(empty.live((1, 1)));
+        let mut rejected = TradeWatermark::default();
+        rejected.subscribed();
+        assert!(!rejected.snapshot(Some((4, 1)), false));
+        assert!(!rejected.snapshot(None, true));
+        assert!(!rejected.live((4, 1)));
+        assert!(rejected.live((5, 1)));
     }
 }
 
@@ -162,69 +247,85 @@ mod captured {
     use serde_json::Value;
 
     use super::{Selector, Step, TradeWatermark};
-    use crate::parse::{Frame, frame, trade_key};
-
-    fn rows(text: &str) -> anyhow::Result<Vec<(u64, bool, String)>> {
-        text.lines()
-            .map(|line| {
-                let row: Value = serde_json::from_str(line)?;
-                Ok((
-                    row.get("connection")
-                        .and_then(Value::as_u64)
-                        .context("connection")?,
-                    row.get("sent").and_then(Value::as_bool).unwrap_or(false),
-                    row.get("raw")
-                        .and_then(Value::as_str)
-                        .context("raw")?
-                        .to_owned(),
-                ))
-            })
-            .collect()
-    }
+    use crate::parse::{Frame, Stream, frame, trade_key};
 
     #[test]
-    fn captured_resubscribe_and_reconnect_keep_book_sequences_increasing() -> anyhow::Result<()> {
-        let mut selector = Selector::default();
+    fn captured_resubscribe_and_reconnect_keep_books_ordered_and_trades_unique()
+    -> anyhow::Result<()> {
+        let mut book = Selector::default();
+        let mut trades = TradeWatermark::default();
         let mut connection = 0;
         let mut catalog = Vec::new();
         let mut steps = Vec::new();
-        for (conn, sent, raw) in rows(include_str!("../test_data/resync-ETH.jsonl"))? {
+        let mut published = 0;
+        let mut trade_frames = Vec::new();
+        for line in include_str!("../test_data/resync-ETH.jsonl").lines() {
+            let row: Value = serde_json::from_str(line)?;
+            let conn = row
+                .get("connection")
+                .and_then(Value::as_u64)
+                .context("connection")?;
             if conn != connection {
                 connection = conn;
-                selector = Selector::default();
+                book = Selector::default();
             }
-            if sent {
-                if raw.contains("v1.book.d") {
-                    selector.resubscribing();
+            let raw = row.get("raw").and_then(Value::as_str).context("raw")?;
+            if row.get("sent").and_then(Value::as_bool) == Some(true) {
+                let request: Value = serde_json::from_str(raw)?;
+                let id = request.get("id").and_then(Value::as_u64).context("id")?;
+                match request.pointer("/params/stream").and_then(Value::as_str) {
+                    Some("v1.book.d") => book.requested(id),
+                    Some("v1.trade") => trades.subscribed(),
+                    _ => {}
                 }
                 continue;
             }
-            match frame(&raw)? {
-                Frame::Subscribed(result) if result.stream == "v1.book.d" => {
-                    let (_, latest, _) = *result.anchors()?.first().context("anchor")?;
-                    selector.acknowledged(latest);
+            match frame(raw)? {
+                Frame::Subscribed {
+                    request: Some(id),
+                    result,
+                } if result.stream == "v1.book.d" => {
+                    let (_, latest, snapshots) = *result.anchors()?.first().context("anchor")?;
+                    anyhow::ensure!(book.acknowledged(id, latest, snapshots), "reply {id}");
                 }
                 Frame::Feed {
-                    stream: crate::parse::Stream::Book,
+                    stream: Stream::Book,
                     sequence,
                     prev,
                     ..
                 } => {
-                    let step = selector.step(sequence, prev);
+                    let step = book.step(sequence, prev);
                     steps.push(step);
                     match step {
-                        Step::Snapshot => catalog.push(selector.anchor().context("anchor")?),
+                        Step::Snapshot { .. } => {
+                            catalog.push(book.anchor().context("anchor")?);
+                        }
                         Step::Deliver => catalog.push(sequence),
                         Step::Skip => {}
                         Step::Gap => anyhow::bail!("unexpected gap at {sequence}"),
                     }
+                }
+                Frame::Feed {
+                    stream: Stream::Trade,
+                    feed,
+                    ..
+                } => {
+                    let trade: Value = serde_json::from_str(feed)?;
+                    let id = trade
+                        .get("trade_id")
+                        .and_then(Value::as_str)
+                        .context("trade id")?;
+                    trade_frames.push((connection, trade_key(id)?));
                 }
                 _ => {}
             }
         }
         assert_eq!(connection, 2);
         assert_eq!(
-            steps.iter().filter(|step| **step == Step::Snapshot).count(),
+            steps
+                .iter()
+                .filter(|step| matches!(step, Step::Snapshot { .. }))
+                .count(),
             3
         );
         assert!(
@@ -232,34 +333,21 @@ mod captured {
             "old subscription frames after the resubscribe request"
         );
         assert!(catalog.windows(2).all(|pair| pair[0] <= pair[1]));
-        Ok(())
-    }
-
-    #[test]
-    fn captured_reconnect_replays_seen_trades_once() -> anyhow::Result<()> {
-        let mut trades = TradeWatermark::default();
-        let mut connection = 0;
-        let mut published = 0;
-        for (conn, _, raw) in rows(include_str!("../test_data/reconnect-ETH.jsonl"))? {
-            if conn != connection {
-                connection = conn;
-                if conn > 1 {
-                    trades.resubscribed();
-                }
-            }
-            let raw: Value = serde_json::from_str(&raw)?;
-            if raw.get("stream").and_then(Value::as_str) == Some("v1.trade") {
-                let id = raw
-                    .pointer("/feed/trade_id")
-                    .and_then(Value::as_str)
-                    .context("id")?;
-                if trades.snapshot(trade_key(id)?) {
+        for conn in [1, 2] {
+            let keys: Vec<_> = trade_frames
+                .iter()
+                .filter(|(c, _)| *c == conn)
+                .map(|(_, key)| *key)
+                .collect();
+            assert_eq!(keys.len(), 3);
+            trades.subscribed();
+            for (index, key) in keys.iter().enumerate() {
+                if trades.snapshot(Some(*key), index + 1 == keys.len()) {
                     published += 1;
                 }
             }
         }
-        assert_eq!(connection, 2);
-        assert_eq!(published, 0, "replayed snapshot trades must not republish");
+        assert_eq!(published, 0, "the reconnect snapshot replays seen trades");
         Ok(())
     }
 }

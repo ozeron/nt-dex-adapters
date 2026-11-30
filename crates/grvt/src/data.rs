@@ -1,7 +1,11 @@
 //! Nautilus lifecycle, REST requests and live subscription demand for public GRVT data.
 //! `book.d` always streams full depth, so a requested depth only bounds REST snapshots.
+//! Instrument requests return fresh listings and merge them into the specs the live feed reads.
+//! New listings become subscribable; a changed tick, step, minimum or funding interval
+//! resubscribes only that instrument's live selectors, and demand is kept. Trade requests may
+//! name several instruments; each is fetched and the rows are merged in `ts_init` order.
 
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, time::Duration};
 
 use anyhow::Context;
 use nautilus_common::{
@@ -28,7 +32,11 @@ use nautilus_model::{
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
 };
-use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -36,12 +44,14 @@ use crate::{
     config::GrvtDataClientConfig,
     http::GrvtHttpClient,
     parse::{Channel, Listing, TickSpec},
-    websocket::{Demand, Feed},
+    rest::BarWindow,
+    websocket::{Demand, Feed, Specs},
 };
 
 #[derive(Debug)]
 struct Session {
     demand: watch::Sender<Demand>,
+    refresh: mpsc::UnboundedSender<Vec<InstrumentId>>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -59,7 +69,7 @@ pub struct GrvtDataClient {
     config: GrvtDataClientConfig,
     http: GrvtHttpClient,
     sender: EventSender<DataEvent>,
-    specs: Arc<HashMap<InstrumentId, TickSpec>>,
+    specs: Specs,
     session: Option<Session>,
 }
 
@@ -71,7 +81,7 @@ impl GrvtDataClient {
             config: config.clone(),
             http: GrvtHttpClient::new(&config.url_http, config.io_timeout_secs)?,
             sender: try_get_data_event_sender().context("GRVT requires a Nautilus data sender")?,
-            specs: Arc::default(),
+            specs: Specs::default(),
             session: None,
         })
     }
@@ -85,7 +95,9 @@ impl GrvtDataClient {
 
     fn spec(&self, id: InstrumentId) -> anyhow::Result<TickSpec> {
         self.specs
-            .get(&id)
+            .read()
+            .map_err(|_| anyhow::anyhow!("GRVT specs lock poisoned"))?
+            .get(id.symbol.as_str())
             .copied()
             .with_context(|| format!("unknown GRVT instrument {id}"))
     }
@@ -155,14 +167,15 @@ impl GrvtDataClient {
         + 'static,
     ) -> anyhow::Result<()> {
         let specs = self.specs.clone();
-        let cancel = self.session()?.cancel.clone();
+        let refresh = self.session()?.refresh.clone();
         self.response(request_id, move |http| async move {
             let listings = http.instruments().await?;
-            if !session_specs_match(&specs, &listings) {
-                cancel.cancel();
-                anyhow::bail!(
-                    "GRVT listings or increments changed; reconnect the data client to reload definitions"
-                );
+            let changed = merge_specs(&specs, &listings)?;
+            if !changed.is_empty() {
+                log::warn!("GRVT definitions changed for {changed:?}; resubscribing them");
+                refresh
+                    .send(changed)
+                    .map_err(|_| anyhow::anyhow!("GRVT session disconnected"))?;
             }
             response(
                 listings.into_iter().map(|row| row.instrument).collect(),
@@ -172,16 +185,33 @@ impl GrvtDataClient {
     }
 }
 
-fn session_specs_match(current: &HashMap<InstrumentId, TickSpec>, listings: &[Listing]) -> bool {
-    listings.len() == current.len()
-        && listings.iter().all(|listing| {
-            current.get(&listing.spec.id).is_some_and(|spec| {
-                spec.tick == listing.spec.tick
-                    && spec.tick.precision == listing.spec.tick.precision
-                    && spec.lot == listing.spec.lot
-                    && spec.lot.precision == listing.spec.lot.precision
-            })
-        })
+fn same_spec(a: &TickSpec, b: &TickSpec) -> bool {
+    a.tick == b.tick
+        && a.tick.precision == b.tick.precision
+        && a.size == b.size
+        && a.size.precision == b.size.precision
+        && a.min_size == b.min_size
+        && a.min_size.precision == b.min_size.precision
+        && a.funding_minutes == b.funding_minutes
+}
+
+pub(crate) fn merge_specs(
+    specs: &Specs,
+    listings: &[Listing],
+) -> anyhow::Result<Vec<InstrumentId>> {
+    let mut current = specs
+        .write()
+        .map_err(|_| anyhow::anyhow!("GRVT specs lock poisoned"))?;
+    let mut changed = Vec::new();
+    for listing in listings {
+        let spec = listing.spec;
+        if let Some(old) = current.insert(spec.id.symbol.to_string(), spec)
+            && !same_spec(&old, &spec)
+        {
+            changed.push(spec.id);
+        }
+    }
+    Ok(changed)
 }
 
 fn now() -> UnixNanos {
@@ -206,7 +236,7 @@ impl DataClient for GrvtDataClient {
         if let Some(session) = &self.session {
             session.cancel.cancel();
         }
-        self.specs = Arc::default();
+        self.specs = Specs::default();
         Ok(())
     }
 
@@ -238,28 +268,27 @@ impl DataClient for GrvtDataClient {
             .await
             .context("load GRVT instruments")?;
         let cancel = CancellationToken::new();
+        let specs = Specs::default();
+        merge_specs(&specs, &listings)?;
+        let (refresh, refreshed) = mpsc::unbounded_channel();
         let feed = Feed {
             config: self.config.clone(),
-            instruments: listings
-                .iter()
-                .map(|listing| (listing.spec.id.symbol.to_string(), listing.spec))
-                .collect(),
+            instruments: specs.clone(),
             sender: self.sender.clone(),
             cancel: cancel.clone(),
         };
         let (demand, receiver) = watch::channel(Demand::new());
-        let task = feed.connect_and_run(receiver).await?;
-        let mut specs = HashMap::with_capacity(listings.len());
+        let task = feed.connect_and_run(receiver, refreshed).await?;
+        log::info!("Loaded {} GRVT perpetual instruments", listings.len());
         for listing in listings {
-            specs.insert(listing.spec.id, listing.spec);
             self.sender
                 .send(DataEvent::Data(listing.instrument.into()))
                 .map_err(|_| anyhow::anyhow!("GRVT data receiver closed during bootstrap"))?;
         }
-        log::info!("Loaded {} GRVT perpetual instruments", specs.len());
-        self.specs = specs.into();
+        self.specs = specs;
         self.session = Some(Session {
             demand,
+            refresh,
             cancel,
             task: get_runtime().spawn(task),
         });
@@ -389,18 +418,26 @@ impl DataClient for GrvtDataClient {
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
-        let id = request.single_instrument_id()?;
-        let spec = self.spec(id)?;
+        anyhow::ensure!(
+            !request.instrument_ids.is_empty(),
+            "GRVT trade request has no instruments"
+        );
+        let specs = request
+            .instrument_ids
+            .iter()
+            .map(|&id| self.spec(id))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let ids = request.instrument_ids.clone();
         let start = datetime_to_unix_nanos(request.start);
         let end = datetime_to_unix_nanos(request.end);
         let limit = request.limit.map(NonZeroUsize::get);
         let client = request.client_id.unwrap_or(self.client_id);
         self.response(request.request_id, move |http| async move {
-            let data = http.trades(spec, start, end, limit).await?;
+            let data = http.trades_for(&specs, start, end, limit).await?;
             Ok(DataResponse::Trades(TradesResponse::new(
                 request.request_id,
                 client,
-                id,
+                ids,
                 data,
                 start,
                 end,
@@ -442,7 +479,7 @@ impl DataClient for GrvtDataClient {
         let client = request.client_id.unwrap_or(self.client_id);
         self.response(request.request_id, move |http| async move {
             let data = http
-                .candles(spec, bar_type, start, end, limit)
+                .candles(spec, bar_type, (start, end), limit, BarWindow::Close)
                 .await?
                 .into_iter()
                 .map(|candle| candle.bar)

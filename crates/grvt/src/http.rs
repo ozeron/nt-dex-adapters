@@ -1,7 +1,10 @@
 //! Anonymous GRVT `full/v1` REST client: instruments, book snapshots and paged history.
-//! History pages walk backwards from `end` with the venue cursor until `start` or `limit`.
+//! History pages walk backwards from `end` with the venue cursor until `start` or `limit`. A page
+//! whose rows were all filtered out (for example the open candle) still follows its cursor; a
+//! repeated cursor, an empty page or a row older than `start` ends the walk. Bars requested by
+//! close time query the venue by open time one interval earlier.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Context;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
@@ -15,7 +18,7 @@ use url::Url;
 
 use crate::{
     parse::{self, Listing, TickSpec},
-    rest::{self, Candle},
+    rest::{self, BarWindow, Candle, Page},
 };
 
 const PAGE: usize = 1000;
@@ -91,11 +94,12 @@ impl GrvtHttpClient {
         &self,
         path: &str,
         body: Value,
-        start: Option<UnixNanos>,
-        end: Option<UnixNanos>,
+        query: (Option<UnixNanos>, Option<UnixNanos>),
+        keep: (Option<UnixNanos>, Option<UnixNanos>),
         limit: Option<usize>,
-        parse: impl Fn(&[u8], UnixNanos) -> anyhow::Result<(Vec<(K, UnixNanos, T)>, Option<String>)>,
+        parse: impl Fn(&[u8]) -> anyhow::Result<Page<K, T>>,
     ) -> anyhow::Result<Vec<T>> {
+        let (start, end) = keep;
         let wanted = limit.unwrap_or(if start.is_some() {
             usize::MAX
         } else {
@@ -104,28 +108,35 @@ impl GrvtHttpClient {
         let Value::Object(mut body) = body else {
             anyhow::bail!("GRVT request body must be an object");
         };
-        if let Some(start) = start {
-            body.insert("start_time".into(), json!(start.as_u64().to_string()));
+        if let Some(from) = query.0 {
+            body.insert("start_time".into(), json!(from.as_u64().to_string()));
         }
-        if let Some(end) = end {
-            body.insert("end_time".into(), json!(end.as_u64().to_string()));
+        if let Some(to) = query.1 {
+            body.insert("end_time".into(), json!(to.as_u64().to_string()));
         }
         let mut rows = BTreeMap::new();
+        let mut cursors = HashSet::new();
         loop {
             body.insert(
                 "limit".into(),
                 json!(wanted.saturating_sub(rows.len()).clamp(1, PAGE)),
             );
-            let (response, received) = self.post(path, &Value::Object(body.clone())).await?;
-            let (page, next) = parse(&response.body, received)?;
-            let before = rows.len();
-            for (key, time, row) in page {
+            let (response, _) = self.post(path, &Value::Object(body.clone())).await?;
+            let page = parse(&response.body)?;
+            let mut older = false;
+            for (key, time, row) in page.rows {
+                older |= start.is_some_and(|s| time < s);
                 if start.is_none_or(|s| time >= s) && end.is_none_or(|e| time <= e) {
                     rows.insert(key, row);
                 }
             }
-            match next {
-                Some(cursor) if rows.len() < wanted && rows.len() > before => {
+            match page.next {
+                Some(cursor)
+                    if rows.len() < wanted
+                        && page.raw > 0
+                        && !older
+                        && cursors.insert(cursor.clone()) =>
+                {
                     body.insert("cursor".into(), json!(cursor));
                 }
                 _ => break,
@@ -142,60 +153,56 @@ impl GrvtHttpClient {
         end: Option<UnixNanos>,
         limit: Option<usize>,
     ) -> anyhow::Result<Vec<TradeTick>> {
-        let rows = self
-            .history(
-                "trade_history",
-                json!({"instrument": spec.id.symbol.as_str()}),
-                start,
-                end,
-                limit,
-                |body, received| {
-                    let (ticks, next) = rest::trades(body, spec, received)?;
-                    let rows = ticks
-                        .into_iter()
-                        .map(|tick| {
-                            Ok((
-                                parse::trade_key(tick.trade_id.as_str())?,
-                                tick.ts_event,
-                                tick,
-                            ))
-                        })
-                        .collect::<anyhow::Result<_>>()?;
-                    Ok((rows, next))
-                },
-            )
-            .await?;
-        Ok(rows)
+        self.history(
+            "trade_history",
+            json!({"instrument": spec.id.symbol.as_str()}),
+            (start, end),
+            (start, end),
+            limit,
+            |body| rest::trades(body, spec),
+        )
+        .await
+    }
+
+    pub async fn trades_for(
+        &self,
+        specs: &[TickSpec],
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        limit: Option<usize>,
+    ) -> anyhow::Result<Vec<TradeTick>> {
+        let mut data = Vec::new();
+        for &spec in specs {
+            data.extend(self.trades(spec, start, end, limit).await?);
+        }
+        data.sort_by_key(|tick| (tick.ts_init, tick.instrument_id));
+        Ok(data)
     }
 
     pub async fn candles(
         &self,
         spec: TickSpec,
         bar_type: BarType,
-        start: Option<UnixNanos>,
-        end: Option<UnixNanos>,
+        window: (Option<UnixNanos>, Option<UnixNanos>),
         limit: Option<usize>,
+        by: BarWindow,
     ) -> anyhow::Result<Vec<Candle>> {
         anyhow::ensure!(
             bar_type.instrument_id() == spec.id,
             "GRVT bar type and instrument differ"
         );
-        let (interval, _) = rest::bar_interval(bar_type)?;
+        let (interval, span) = rest::bar_interval(bar_type)?;
+        let opens = |time: Option<UnixNanos>| match by {
+            BarWindow::Open => time,
+            BarWindow::Close => time.map(|t| UnixNanos::from(t.as_u64().saturating_sub(span))),
+        };
         self.history(
             "kline",
             json!({"instrument": spec.id.symbol.as_str(), "interval": interval, "type": "TRADE"}),
-            start,
-            end,
+            (opens(window.0), opens(window.1)),
+            window,
             limit,
-            |body, received| {
-                let (rows, next) = rest::candles(body, spec, bar_type, received)?;
-                Ok((
-                    rows.into_iter()
-                        .map(|row| (row.open_time, row.open_time, row))
-                        .collect(),
-                    next,
-                ))
-            },
+            |body| rest::candles(body, spec, bar_type, by),
         )
         .await
     }
@@ -210,19 +217,176 @@ impl GrvtHttpClient {
         self.history(
             "funding",
             json!({"instrument": spec.id.symbol.as_str()}),
-            start,
-            end,
+            (start, end),
+            (start, end),
             limit,
-            |body, received| {
-                let (rows, next) = rest::funding(body, spec, received)?;
-                Ok((
-                    rows.into_iter()
-                        .map(|row| (row.ts_event, row.ts_event, row))
-                        .collect(),
-                    next,
-                ))
-            },
+            |body| rest::funding(body, spec),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+    async fn mock(
+        reply: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
+    ) -> anyhow::Result<(String, Seen)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let seen = Seen::default();
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let (path, body) = loop {
+                    let Ok(read) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    buffer.extend_from_slice(chunk.get(..read).unwrap_or_default());
+                    let text = String::from_utf8_lossy(&buffer).to_string();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+                        break (path, serde_json::from_str(body).unwrap_or(Value::Null));
+                    }
+                };
+                let response = reply(&path, &body).to_string();
+                if let Ok(mut seen) = log.lock() {
+                    seen.push((path, body));
+                }
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            }
+        });
+        Ok((base, seen))
+    }
+
+    fn spec(symbol: &str) -> anyhow::Result<TickSpec> {
+        Ok(TickSpec {
+            id: crate::instrument_id(symbol)?,
+            tick: "0.1".parse().map_err(anyhow::Error::msg)?,
+            size: "0.000000001".parse().map_err(anyhow::Error::msg)?,
+            min_size: "0.001".parse().map_err(anyhow::Error::msg)?,
+            funding_minutes: Some(480),
+        })
+    }
+
+    const T0: u64 = 1_796_032_800_000_000_000;
+
+    fn candle(open: u64, close: u64) -> Value {
+        json!({"open_time": open.to_string(), "close_time": close.to_string(), "open": "100.0",
+            "high": "101.0", "low": "99.0", "close": "100.5", "volume_b": "0.000552948",
+            "trades": 1, "instrument": "BTC_USDT_Perp"})
+    }
+
+    #[tokio::test]
+    async fn bars_follow_cursors_past_the_open_candle_and_window_on_close() -> anyhow::Result<()> {
+        let minute = rest::MINUTE;
+        let (base, seen) = mock(move |_, body| {
+            if body.get("cursor").is_none() {
+                json!({"result": [candle(T0 + 2 * minute, T0 + 2 * minute + 7)], "next": "c1"})
+            } else {
+                json!({"result": [candle(T0 + minute, T0 + 2 * minute), candle(T0, T0 + minute),
+                    candle(T0 - minute, T0)], "next": "c2"})
+            }
+        })
+        .await?;
+        let http = GrvtHttpClient::new(&base, 5)?;
+        let btc = spec("BTC_USDT_Perp")?;
+        let bar_type: BarType = "BTC_USDT_Perp.GRVT-1-MINUTE-LAST-EXTERNAL".parse()?;
+        let window = (
+            Some(UnixNanos::from(T0 + minute)),
+            Some(UnixNanos::from(T0 + 2 * minute)),
+        );
+        let bars = http
+            .candles(btc, bar_type, window, None, BarWindow::Close)
+            .await?;
+        let closes: Vec<_> = bars.iter().map(|c| c.bar.ts_event.as_u64()).collect();
+        assert_eq!(closes, [T0 + minute, T0 + 2 * minute]);
+        let first = seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lock"))?
+            .first()
+            .cloned();
+        let (_, body) = first.context("request")?;
+        assert_eq!(body.get("start_time"), Some(&json!(T0.to_string())));
+        assert_eq!(
+            body.get("end_time"),
+            Some(&json!((T0 + minute).to_string()))
+        );
+        let latest = http
+            .candles(btc, bar_type, (None, None), Some(1), BarWindow::Close)
+            .await?;
+        assert_eq!(
+            latest.len(),
+            1,
+            "limit 1 must skip the open candle and follow the cursor"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_instrument_trades_merge_in_time_order() -> anyhow::Result<()> {
+        let (base, _) = mock(|_, body| {
+            let symbol = body.get("instrument").and_then(Value::as_str).unwrap_or("");
+            let rows: Vec<Value> = (0..2_u64)
+                .map(|n| {
+                    let offset = if symbol == "BTC_USDT_Perp" {
+                        2 * n
+                    } else {
+                        2 * n + 1
+                    };
+                    json!({"event_time": (T0 + offset).to_string(), "instrument": symbol,
+                        "is_taker_buyer": n == 0, "size": "0.000552948", "price": "100.0",
+                        "trade_id": format!("{}-1", 10 + offset)})
+                })
+                .collect();
+            json!({"result": rows, "next": ""})
+        })
+        .await?;
+        let http = GrvtHttpClient::new(&base, 5)?;
+        let specs = [spec("BTC_USDT_Perp")?, spec("ETH_USDT_Perp")?];
+        let ticks = http
+            .trades_for(
+                &specs,
+                Some(UnixNanos::from(T0)),
+                Some(UnixNanos::from(T0 + 10)),
+                None,
+            )
+            .await?;
+        let order: Vec<_> = ticks
+            .iter()
+            .map(|t| (t.ts_init.as_u64() - T0, t.instrument_id.symbol.to_string()))
+            .collect();
+        assert_eq!(order.len(), 4);
+        assert!(order.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert_eq!(order.first().map(|o| o.1.as_str()), Some("BTC_USDT_Perp"));
+        assert_eq!(order.get(1).map(|o| o.1.as_str()), Some("ETH_USDT_Perp"));
+        Ok(())
     }
 }

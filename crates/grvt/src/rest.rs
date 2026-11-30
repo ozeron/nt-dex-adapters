@@ -1,7 +1,11 @@
 //! Pure decoders for GRVT public REST books, trade history, closed klines and funding history.
-//! History endpoints page in reverse chronological order with an opaque `next` cursor.
-//! A kline is closed when `close_time` equals `open_time` plus the interval; the open
-//! candle reports its latest trade time instead.
+//! History endpoints page in reverse chronological order with an opaque `next` cursor. Each
+//! decoder returns `(key, time, row)` triples plus the raw row count, so the pager can follow a
+//! cursor past pages whose rows were all filtered out. Historical rows carry their event time as
+//! `ts_init` (bars: the close), because Nautilus trims responses to the requested bounds on
+//! `ts_init`. A kline is closed when `close_time` equals `open_time` plus the interval; the open
+//! candle reports its latest trade time instead. Klines can be windowed by open (reconciliation
+//! against minutes) or by close (the `ts_event` of a Nautilus bar).
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
@@ -16,21 +20,34 @@ use serde::Deserialize;
 
 use crate::{
     common::{nanos, percent_rate, price},
-    parse::{Text, TickSpec, WireBook, WireTrade},
+    parse::{Text, TickSpec, TradeKey, WireBook, WireTrade},
 };
 
 pub(crate) const MINUTE: u64 = 60_000_000_000;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
+const WEEK: u64 = 7 * DAY;
 
 #[derive(Deserialize)]
-struct Page<T> {
+struct Envelope<T> {
     result: T,
     #[serde(default)]
     next: Option<String>,
 }
 
-pub(crate) fn next_cursor(next: Option<String>) -> Option<String> {
+pub(crate) struct Page<K, T> {
+    pub rows: Vec<(K, UnixNanos, T)>,
+    pub raw: usize,
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarWindow {
+    Open,
+    Close,
+}
+
+fn next_cursor(next: Option<String>) -> Option<String> {
     next.filter(|cursor| !cursor.is_empty())
 }
 
@@ -57,13 +74,16 @@ pub(crate) fn bar_interval(bar_type: BarType) -> anyhow::Result<(&'static str, u
         (BarAggregation::Day, 1) => ("CI_1_D", DAY),
         (BarAggregation::Day, 3) => ("CI_3_D", 3 * DAY),
         (BarAggregation::Day, 5) => ("CI_5_D", 5 * DAY),
-        (BarAggregation::Week, 1) => ("CI_1_W", 7 * DAY),
+        (BarAggregation::Week, 1) => ("CI_1_W", WEEK),
+        (BarAggregation::Week, 2) => ("CI_2_W", 2 * WEEK),
+        (BarAggregation::Week, 3) => ("CI_3_W", 3 * WEEK),
+        (BarAggregation::Week, 4) => ("CI_4_W", 4 * WEEK),
         _ => anyhow::bail!("unsupported GRVT kline interval {bar_type}"),
     })
 }
 
 pub(crate) fn book(body: &[u8], spec: TickSpec, depth: Option<usize>) -> anyhow::Result<OrderBook> {
-    let mut page: Page<WireBook> = serde_json::from_slice(body)?;
+    let mut page: Envelope<WireBook> = serde_json::from_slice(body)?;
     if let Some(depth) = depth {
         page.result.truncate(depth);
     }
@@ -73,18 +93,22 @@ pub(crate) fn book(body: &[u8], spec: TickSpec, depth: Option<usize>) -> anyhow:
     Ok(book)
 }
 
-pub(crate) fn trades(
-    body: &[u8],
-    spec: TickSpec,
-    received: UnixNanos,
-) -> anyhow::Result<(Vec<TradeTick>, Option<String>)> {
-    let page: Page<Vec<WireTrade>> = serde_json::from_slice(body)?;
-    let ticks = page
+pub(crate) fn trades(body: &[u8], spec: TickSpec) -> anyhow::Result<Page<TradeKey, TradeTick>> {
+    let page: Envelope<Vec<WireTrade>> = serde_json::from_slice(body)?;
+    let rows = page
         .result
         .iter()
-        .map(|trade| trade.tick(spec, received))
+        .map(|trade| {
+            let mut tick = trade.tick(spec, UnixNanos::default())?;
+            tick.ts_init = tick.ts_event;
+            Ok((trade.key()?, tick.ts_event, tick))
+        })
         .collect::<anyhow::Result<_>>()?;
-    Ok((ticks, next_cursor(page.next)))
+    Ok(Page {
+        rows,
+        raw: page.result.len(),
+        next: next_cursor(page.next),
+    })
 }
 
 #[derive(Deserialize)]
@@ -114,27 +138,28 @@ pub struct Candle {
     pub trades: u64,
 }
 
-fn volume(value: &str, lot: Quantity) -> anyhow::Result<Quantity> {
+fn volume(value: &str, step: Quantity) -> anyhow::Result<Quantity> {
     let decimal = Decimal::from_str_exact(value)?;
     anyhow::ensure!(
         !decimal.is_sign_negative()
             && decimal
-                .checked_rem(lot.as_decimal())
+                .checked_rem(step.as_decimal())
                 .is_some_and(|remainder| remainder.is_zero()),
-        "GRVT kline volume {value} is off lot {lot}"
+        "GRVT kline volume {value} is off step {step}"
     );
-    Ok(Quantity::from_decimal_dp(decimal, lot.precision)?)
+    Ok(Quantity::from_decimal_dp(decimal, step.precision)?)
 }
 
 pub(crate) fn candles(
     body: &[u8],
     spec: TickSpec,
     bar_type: BarType,
-    received: UnixNanos,
-) -> anyhow::Result<(Vec<Candle>, Option<String>)> {
+    window: BarWindow,
+) -> anyhow::Result<Page<u64, Candle>> {
     let (_, span) = bar_interval(bar_type)?;
-    let page: Page<Vec<WireCandle>> = serde_json::from_slice(body)?;
-    let mut out = Vec::new();
+    let page: Envelope<Vec<WireCandle>> = serde_json::from_slice(body)?;
+    let raw = page.result.len();
+    let mut rows = Vec::new();
     for row in page.result {
         anyhow::ensure!(
             row.instrument == spec.id.symbol.as_str(),
@@ -142,30 +167,41 @@ pub(crate) fn candles(
             row.instrument
         );
         let open_time = nanos(row.open_time.0)?;
-        let close = open_time
-            .as_u64()
-            .checked_add(span)
-            .context("GRVT kline close overflow")?;
-        if nanos(row.close_time.0)?.as_u64() != close {
+        let close = UnixNanos::from(
+            open_time
+                .as_u64()
+                .checked_add(span)
+                .context("GRVT kline close overflow")?,
+        );
+        if nanos(row.close_time.0)? != close {
             continue;
         }
         let px = |value: &str| -> anyhow::Result<Price> { price(value, spec.tick) };
-        out.push(Candle {
+        let candle = Candle {
             bar: Bar::new_checked(
                 bar_type,
                 px(row.open.0)?,
                 px(row.high.0)?,
                 px(row.low.0)?,
                 px(row.close.0)?,
-                volume(row.volume_b.0, spec.lot)?,
-                UnixNanos::from(close),
-                received,
+                volume(row.volume_b.0, spec.size)?,
+                close,
+                close,
             )?,
             open_time,
             trades: row.trades,
-        });
+        };
+        let time = match window {
+            BarWindow::Open => open_time,
+            BarWindow::Close => close,
+        };
+        rows.push((open_time.as_u64(), time, candle));
     }
-    Ok((out, next_cursor(page.next)))
+    Ok(Page {
+        rows,
+        raw,
+        next: next_cursor(page.next),
+    })
 }
 
 #[derive(Deserialize)]
@@ -178,13 +214,9 @@ struct WireFunding<'a> {
     funding_interval_hours: Option<u16>,
 }
 
-pub(crate) fn funding(
-    body: &[u8],
-    spec: TickSpec,
-    received: UnixNanos,
-) -> anyhow::Result<(Vec<FundingRateUpdate>, Option<String>)> {
-    let page: Page<Vec<WireFunding>> = serde_json::from_slice(body)?;
-    let rates = page
+pub(crate) fn funding(body: &[u8], spec: TickSpec) -> anyhow::Result<Page<u64, FundingRateUpdate>> {
+    let page: Envelope<Vec<WireFunding>> = serde_json::from_slice(body)?;
+    let rows = page
         .result
         .iter()
         .map(|row| {
@@ -193,19 +225,25 @@ pub(crate) fn funding(
                 "wrong GRVT funding instrument {}",
                 row.instrument
             );
-            Ok(FundingRateUpdate::new(
+            let time = nanos(row.funding_time.0)?;
+            let rate = FundingRateUpdate::new(
                 spec.id,
                 percent_rate(row.funding_rate.0)?,
                 row.funding_interval_hours
                     .and_then(|hours| hours.checked_mul(60))
                     .or(spec.funding_minutes),
                 None,
-                nanos(row.funding_time.0)?,
-                received,
-            ))
+                time,
+                time,
+            );
+            Ok((time.as_u64(), time, rate))
         })
         .collect::<anyhow::Result<_>>()?;
-    Ok((rates, next_cursor(page.next)))
+    Ok(Page {
+        rows,
+        raw: page.result.len(),
+        next: next_cursor(page.next),
+    })
 }
 
 #[cfg(test)]
@@ -251,17 +289,35 @@ mod tests {
     fn closed_klines_keep_trade_counts_and_skip_open_candle() -> anyhow::Result<()> {
         let spec = spec("BTC_USDT_Perp")?;
         let bar_type: BarType = "BTC_USDT_Perp.GRVT-1-MINUTE-LAST-EXTERNAL".parse()?;
-        let (received, raw) = fixture(include_str!("../test_data/rest-kline-BTC.jsonl"))?;
-        let (rows, next) = candles(raw.as_bytes(), spec, bar_type, received)?;
-        assert!(next.is_some());
-        assert_eq!(rows.len(), 2, "open candle must be skipped");
-        let traded = rows
+        let (_, raw) = fixture(include_str!("../test_data/rest-kline-BTC.jsonl"))?;
+        let page = candles(raw.as_bytes(), spec, bar_type, BarWindow::Close)?;
+        assert!(page.next.is_some());
+        assert_eq!(
+            (page.rows.len(), page.raw),
+            (2, 3),
+            "open candle must be skipped"
+        );
+        assert!(
+            page.rows
+                .iter()
+                .all(|(_, time, row)| *time == row.bar.ts_event
+                    && row.bar.ts_init == row.bar.ts_event)
+        );
+        let by_open = candles(raw.as_bytes(), spec, bar_type, BarWindow::Open)?;
+        assert!(
+            by_open
+                .rows
+                .iter()
+                .all(|(_, time, row)| *time == row.open_time)
+        );
+        let (_, _, traded) = page
+            .rows
             .iter()
-            .find(|row| row.trades > 0)
+            .find(|(_, _, row)| row.trades > 0)
             .context("no traded candle")?;
         assert_eq!(
             (traded.trades, traded.bar.volume.to_string()),
-            (4, "0.017".to_owned())
+            (4, "0.017000000".to_owned())
         );
         assert_eq!(
             traded.bar.ts_event.as_u64() - traded.open_time.as_u64(),
@@ -273,20 +329,135 @@ mod tests {
     #[test]
     fn trade_history_and_funding_history_decode() -> anyhow::Result<()> {
         let spec = spec("BTC_USDT_Perp")?;
-        let (received, raw) = fixture(include_str!("../test_data/rest-trade-history-BTC.jsonl"))?;
-        let (ticks, next) = trades(raw.as_bytes(), spec, received)?;
-        assert_eq!(ticks.len(), 2);
-        assert!(next.is_some());
-        assert!(ticks.iter().all(|tick| tick.ts_init == received));
-        let (received, raw) = fixture(include_str!("../test_data/rest-funding-BTC.jsonl"))?;
-        let (rates, _) = funding(raw.as_bytes(), spec, received)?;
+        let (_, raw) = fixture(include_str!("../test_data/rest-trade-history-BTC.jsonl"))?;
+        let page = trades(raw.as_bytes(), spec)?;
+        assert_eq!(page.rows.len(), 2);
+        assert!(page.next.is_some());
+        assert!(
+            page.rows
+                .iter()
+                .all(|(_, time, tick)| *time == tick.ts_event)
+        );
+        let (_, raw) = fixture(include_str!("../test_data/rest-funding-BTC.jsonl"))?;
+        let rates: Vec<_> = funding(raw.as_bytes(), spec)?
+            .rows
+            .into_iter()
+            .map(|(_, _, rate)| rate)
+            .collect();
         assert_eq!(rates.len(), 3);
+        assert!(rates.iter().all(|rate| rate.ts_init == rate.ts_event));
         let expected = Decimal::from_str_exact("0.0001")?;
         assert!(
             rates
                 .iter()
                 .all(|rate| rate.rate == expected && rate.interval == Some(480))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn candle_volume_finer_than_min_size_and_week_intervals() -> anyhow::Result<()> {
+        let spec = spec("BTC_USDT_Perp")?;
+        assert_eq!(
+            volume("15.171552948", spec.size)?.to_string(),
+            "15.171552948"
+        );
+        for (bar, interval, weeks) in [
+            ("2-WEEK", "CI_2_W", 2),
+            ("3-WEEK", "CI_3_W", 3),
+            ("4-WEEK", "CI_4_W", 4),
+        ] {
+            let bar_type: BarType = format!("BTC_USDT_Perp.GRVT-{bar}-LAST-EXTERNAL").parse()?;
+            assert_eq!(bar_interval(bar_type)?, (interval, weeks * WEEK));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn history_rows_survive_nautilus_bounds_trimming() -> anyhow::Result<()> {
+        use nautilus_common::messages::data::{
+            BarsResponse, DataResponse, FundingRatesResponse, TradesResponse,
+        };
+        use nautilus_core::UUID4;
+        use nautilus_model::identifiers::ClientId;
+
+        let spec = spec("BTC_USDT_Perp")?;
+        let client = ClientId::new("GRVT");
+        let bounds = |times: &[UnixNanos]| -> anyhow::Result<(UnixNanos, UnixNanos)> {
+            Ok((
+                *times.iter().min().context("rows")?,
+                *times.iter().max().context("rows")?,
+            ))
+        };
+        let (_, raw) = fixture(include_str!("../test_data/rest-trade-history-BTC.jsonl"))?;
+        let ticks: Vec<_> = trades(raw.as_bytes(), spec)?
+            .rows
+            .into_iter()
+            .map(|(_, _, tick)| tick)
+            .collect();
+        let (start, end) = bounds(&ticks.iter().map(|t| t.ts_event).collect::<Vec<_>>())?;
+        let mut response = DataResponse::Trades(TradesResponse::new(
+            UUID4::new(),
+            client,
+            spec.id,
+            ticks.clone(),
+            Some(start),
+            Some(end),
+            UnixNanos::from(u64::MAX),
+            None,
+        ));
+        response.trim_to_bounds();
+        let DataResponse::Trades(trimmed) = response else {
+            anyhow::bail!("trades")
+        };
+        assert_eq!(trimmed.data.len(), ticks.len());
+
+        let bar_type: BarType = "BTC_USDT_Perp.GRVT-1-MINUTE-LAST-EXTERNAL".parse()?;
+        let (_, raw) = fixture(include_str!("../test_data/rest-kline-BTC.jsonl"))?;
+        let bars: Vec<_> = candles(raw.as_bytes(), spec, bar_type, BarWindow::Close)?
+            .rows
+            .into_iter()
+            .map(|(_, _, candle)| candle.bar)
+            .collect();
+        let (start, end) = bounds(&bars.iter().map(|b| b.ts_event).collect::<Vec<_>>())?;
+        let mut response = DataResponse::Bars(BarsResponse::new(
+            UUID4::new(),
+            client,
+            bar_type,
+            bars.clone(),
+            Some(start),
+            Some(end),
+            UnixNanos::from(u64::MAX),
+            None,
+        ));
+        response.trim_to_bounds();
+        let DataResponse::Bars(trimmed) = response else {
+            anyhow::bail!("bars")
+        };
+        assert_eq!(trimmed.data.len(), bars.len());
+
+        let (_, raw) = fixture(include_str!("../test_data/rest-funding-BTC.jsonl"))?;
+        let rates: Vec<_> = funding(raw.as_bytes(), spec)?
+            .rows
+            .into_iter()
+            .map(|(_, _, rate)| rate)
+            .collect();
+        let (start, end) = bounds(&rates.iter().map(|r| r.ts_event).collect::<Vec<_>>())?;
+        let mut response = DataResponse::FundingRates(FundingRatesResponse::new(
+            UUID4::new(),
+            client,
+            spec.id,
+            rates.clone(),
+            Some(start),
+            Some(end),
+            UnixNanos::from(u64::MAX),
+            None,
+        ));
+        response.trim_to_bounds();
+        let DataResponse::FundingRates(trimmed) = response else {
+            anyhow::bail!("funding")
+        };
+        assert_eq!(trimmed.data.len(), rates.len());
         Ok(())
     }
 }
