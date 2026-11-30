@@ -3,6 +3,9 @@
 //! instrument within one connection only; a delta whose `prevSeq` is not the last published `seq`
 //! marks the book unsynced, drops further deltas, and resubscribes, which makes the node send a
 //! fresh snapshot at once. A book silent for `stale_book_secs` is resubscribed the same way.
+//! Because the venue restarts sequences on a new connection, a snapshot that would not move past
+//! the last published sequence shifts that book's sequences past it, so published sequences keep
+//! rising across reconnects; gap checks still use the venue's own numbers.
 //! Each book goes through a `Ladder` that keeps the venue's 200-level window, and the same
 //! subscription feeds book deltas and top-ten depth. Demand arrives as one map from each
 //! subscription to the generation it was added in, so a join is never read apart from the demand
@@ -96,6 +99,7 @@ impl Wire {
 #[derive(Debug)]
 struct BookState {
     last_seq: Option<u64>,
+    offset: u64,
     last_frame: Instant,
     ladder: Ladder,
 }
@@ -104,6 +108,7 @@ impl BookState {
     fn new() -> Self {
         Self {
             last_seq: None,
+            offset: 0,
             last_frame: Instant::now(),
             ladder: Ladder::default(),
         }
@@ -111,7 +116,8 @@ impl BookState {
 }
 
 #[derive(Debug, Default)]
-struct TradeState {
+struct Carried {
+    book_floors: HashMap<u64, u64>,
     recent: RecentTrades,
     owners: HashMap<u64, u64>,
     marks: HashMap<u64, Mark>,
@@ -230,7 +236,7 @@ impl Stream {
         Ok(async move {
             let mut socket = Some(first);
             let mut backoff = 1u64;
-            let mut trades = TradeState::default();
+            let mut trades = Carried::default();
             while !self.sender.is_closed() {
                 let started = Instant::now();
                 let run = async {
@@ -271,7 +277,7 @@ impl Stream {
         Ok(())
     }
 
-    fn own_trades(&self, demand: &Demand, trades: &mut TradeState) -> HashSet<u64> {
+    fn own_trades(&self, demand: &Demand, trades: &mut Carried) -> HashSet<u64> {
         let owners: HashMap<u64, u64> = demand
             .iter()
             .filter(|((channel, _), _)| *channel == Channel::Trades)
@@ -303,7 +309,7 @@ impl Stream {
         wanted: &BTreeSet<Wire>,
         session: &mut Session,
         fresh: &HashSet<u64>,
-        trades: &mut TradeState,
+        trades: &mut Carried,
     ) -> anyhow::Result<()> {
         for &wire in subscribed.difference(wanted) {
             self.send(ws, wire.frame("unsubscribe")).await?;
@@ -361,7 +367,7 @@ impl Stream {
         &self,
         mut ws: Socket,
         rx: &mut watch::Receiver<Demand>,
-        trades: &mut TradeState,
+        trades: &mut Carried,
     ) -> anyhow::Result<()> {
         let stale = Duration::from_secs(self.config.stale_book_secs);
         let pong_timeout = Duration::from_secs(self.config.pong_timeout_secs);
@@ -461,7 +467,7 @@ impl Stream {
         text: &str,
         demand: &Demand,
         session: &mut Session,
-        trades: &mut TradeState,
+        trades: &mut Carried,
     ) -> anyhow::Result<Vec<Data>> {
         let received = get_atomic_clock_realtime().get_time_ns();
         if self.config.debug_frames {
@@ -479,7 +485,7 @@ impl Stream {
             return Ok(Vec::new());
         };
         let result = match channel {
-            "l2BookDepth" => self.depth(data.get(), demand, session, received),
+            "l2BookDepth" => self.depth(data.get(), demand, session, trades, received),
             "bbo" => self.bbo(data.get(), demand, received),
             "trades" => self.trades(data.get(), demand, trades, received),
             "allAssetCtxs" => self.contexts(data.get(), demand, received),
@@ -499,6 +505,7 @@ impl Stream {
         data: &str,
         demand: &Demand,
         session: &mut Session,
+        carried: &mut Carried,
         received: UnixNanos,
     ) -> anyhow::Result<Vec<Data>> {
         let depth: WireDepth = serde_json::from_str(data)?;
@@ -528,18 +535,28 @@ impl Stream {
                 Some(_) => {}
             }
         }
+        let floor = carried.book_floors.get(&depth.id).copied().unwrap_or(0);
+        if depth.is_snapshot() && depth.seq.saturating_add(book.offset) <= floor {
+            book.offset = floor.saturating_add(1).saturating_sub(depth.seq);
+        }
+        let sequence = depth.seq.saturating_add(book.offset);
         match book.ladder.apply(&depth, spec, received) {
             Ok(batch) => {
                 book.last_seq = Some(depth.seq);
                 book.last_frame = Instant::now();
                 let mut out = Vec::with_capacity(2);
-                if let Some(batch) = batch {
+                if let Some(mut batch) = batch {
+                    carried.book_floors.insert(depth.id, sequence.max(floor));
+                    batch.sequence = sequence;
+                    for delta in &mut batch.deltas {
+                        delta.sequence = sequence;
+                    }
                     let (event, init) = (batch.ts_event, batch.ts_init);
                     if deltas {
                         out.push(Data::BookDeltas(Box::new(batch)));
                     }
                     if top
-                        && let Some(depth10) = book.ladder.depth10(spec, depth.seq, event, init)?
+                        && let Some(depth10) = book.ladder.depth10(spec, sequence, event, init)?
                     {
                         out.push(Data::BookDepth(Box::new(depth10)));
                     }
@@ -573,7 +590,7 @@ impl Stream {
         &self,
         data: &str,
         demand: &Demand,
-        trades: &mut TradeState,
+        trades: &mut Carried,
         received: UnixNanos,
     ) -> anyhow::Result<Vec<Data>> {
         let rows: Vec<&RawValue> = serde_json::from_str(data)?;
@@ -643,12 +660,12 @@ impl Stream {
         index: u64,
         generation: u64,
         fetched: anyhow::Result<(Vec<u8>, UnixNanos)>,
-        trades: &mut TradeState,
+        trades: &mut Carried,
     ) -> Vec<Data> {
         if trades.owners.get(&index) != Some(&generation) {
             return Vec::new();
         }
-        let TradeState {
+        let Carried {
             marks, recovering, ..
         } = trades;
         let (Some(&spec), Some(mark), Some(recovery)) = (
@@ -890,14 +907,26 @@ mod tests {
         );
         let raw = r#"{"coin":"BTC-USDC","id":1,"type":"delta","seq":11,"prevSeq":10,"levels":[[],[]],"time":10}"#;
         assert_eq!(
-            stream.depth(raw, &demand, &mut session, 0.into())?,
+            stream.depth(
+                raw,
+                &demand,
+                &mut session,
+                &mut Carried::default(),
+                0.into()
+            )?,
             Vec::<Data>::new()
         );
         assert_eq!(session.books.get(&1).context("book")?.last_frame, start);
         let invalid = r#"{"coin":"BTC-USDC","id":1,"type":"snapshot","seq":12,"prevSeq":null,"levels":[[{"px":"0","sz":"1","n":1}],[]],"time":11}"#;
         assert!(
             stream
-                .depth(invalid, &demand, &mut session, 0.into())
+                .depth(
+                    invalid,
+                    &demand,
+                    &mut session,
+                    &mut Carried::default(),
+                    0.into()
+                )
                 .is_err()
         );
         assert_eq!(session.resync, BTreeSet::new());
@@ -924,15 +953,27 @@ mod tests {
         for (before, after) in [(&top, &both), (&both, &rejoined)] {
             let mut session = Session::new();
             session.books.insert(1, BookState::new());
-            let first = stream.depth(snapshot, before, &mut session, 0.into())?;
+            let first = stream.depth(
+                snapshot,
+                before,
+                &mut session,
+                &mut Carried::default(),
+                0.into(),
+            )?;
             assert_ne!(first, Vec::<Data>::new());
             stream.share_books(before, after, &subscribed, &mut session);
             assert_eq!(session.resync, BTreeSet::from([1]));
             assert_eq!(
-                stream.depth(next, after, &mut session, 0.into())?,
+                stream.depth(next, after, &mut session, &mut Carried::default(), 0.into())?,
                 Vec::<Data>::new()
             );
-            let fresh = stream.depth(snapshot, after, &mut session, 0.into())?;
+            let fresh = stream.depth(
+                snapshot,
+                after,
+                &mut session,
+                &mut Carried::default(),
+                0.into(),
+            )?;
             let Some(Data::BookDeltas(batch)) = fresh.first() else {
                 anyhow::bail!("expected a snapshot for the new deltas consumer, got {fresh:?}");
             };
@@ -945,14 +986,52 @@ mod tests {
         let deltas = Demand::from([((Channel::Depth, spec.id), 2)]);
         let mut session = Session::new();
         session.books.insert(1, BookState::new());
-        stream.depth(snapshot, &top, &mut session, 0.into())?;
+        stream.depth(
+            snapshot,
+            &top,
+            &mut session,
+            &mut Carried::default(),
+            0.into(),
+        )?;
         stream.share_books(&deltas, &both, &subscribed, &mut session);
         assert!(session.resync.is_empty());
-        let next = stream.depth(next, &both, &mut session, 0.into())?;
+        let next = stream.depth(next, &both, &mut session, &mut Carried::default(), 0.into())?;
         assert!(matches!(
             next.as_slice(),
             [Data::BookDeltas(_), Data::BookDepth(_)]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn book_sequences_keep_rising_when_a_new_connection_restarts_them() -> anyhow::Result<()> {
+        let spec = btc()?;
+        let (sender, _events) = mpsc::unbounded_channel();
+        let (stream, _) = stream(String::new(), sender)?;
+        let demand = Demand::from([((Channel::Depth, spec.id), 1)]);
+        let frame = |kind: &str, seq: u64, prev: Option<u64>| {
+            json!({"coin":"BTC-USDC","id":1,"type":kind,"seq":seq,"prevSeq":prev,"time":seq,
+                "levels":[[{"px":"60000.0","sz":"1","n":1}],[{"px":"60001.0","sz":"1","n":1}]]})
+            .to_string()
+        };
+        let mut carried = Carried::default();
+        let mut published = Vec::new();
+        for frames in [
+            vec![frame("snapshot", 100, None), frame("delta", 101, Some(100))],
+            vec![frame("snapshot", 7, None), frame("delta", 8, Some(7))],
+        ] {
+            let mut session = Session::new();
+            session.books.insert(1, BookState::new());
+            for raw in frames {
+                for data in stream.depth(&raw, &demand, &mut session, &mut carried, 0.into())? {
+                    if let Data::BookDeltas(batch) = data {
+                        assert!(batch.deltas.iter().all(|d| d.sequence == batch.sequence));
+                        published.push(batch.sequence);
+                    }
+                }
+            }
+        }
+        assert_eq!(published, [100, 101, 102, 103]);
         Ok(())
     }
 
@@ -965,7 +1044,7 @@ mod tests {
             "sz":"0.0010","time":100,"hash":"0x1","tid":7,"users":["0xa","0xb"]})
         .to_string();
         let wire: WireTrade = serde_json::from_str(&row)?;
-        let mut trades = TradeState::default();
+        let mut trades = Carried::default();
         let first = Demand::from([((Channel::Trades, spec.id), 1)]);
         assert_eq!(stream.own_trades(&first, &mut trades), HashSet::from([1]));
         assert!(stream.own_trades(&first, &mut trades).is_empty());
