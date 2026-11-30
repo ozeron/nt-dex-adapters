@@ -48,7 +48,7 @@ use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    common::venue,
+    common::{Stamps, venue},
     config::TxflowDataClientConfig,
     http::TxflowHttpClient,
     parse::{TickSpec, candle_interval, interval_open},
@@ -305,11 +305,13 @@ impl DataClient for TxflowDataClient {
             .context("load TxFlow instruments")?;
         let cancel = CancellationToken::new();
         let connected = Arc::default();
+        let stamps = Stamps::default();
         let stream = Stream {
             connected: Arc::clone(&connected),
             config: self.config.clone(),
             http: self.http.clone(),
             recovery_delay: RECOVERY_DELAY,
+            stamps: stamps.clone(),
             specs: specs.iter().map(|spec| (spec.index, *spec)).collect(),
             sender: self.sender.clone(),
             cancel: cancel.clone(),
@@ -340,6 +342,7 @@ impl DataClient for TxflowDataClient {
             specs: specs.iter().map(|spec| (spec.id, *spec)).collect(),
             sender: self.sender.clone(),
             status_every: Duration::from_secs(self.config.instrument_status_poll_secs),
+            stamps,
         };
         let task = stream.connect_and_run(self.demand.subscribe()).await?;
         let resumed = now_ms();

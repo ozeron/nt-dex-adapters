@@ -45,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     book::Ladder,
+    common::Stamps,
     config::TxflowDataClientConfig,
     http::TxflowHttpClient,
     parse::{TickSpec, WireBbo, WireCtx, WireDepth, WireTrade},
@@ -164,6 +165,7 @@ pub(crate) struct Stream {
     pub cancel: CancellationToken,
     pub connected: Arc<AtomicBool>,
     pub recovery_delay: Duration,
+    pub stamps: Stamps,
 }
 
 struct Session {
@@ -397,7 +399,7 @@ impl Stream {
                     Some(joined) = recoveries.join_next(), if !recoveries.is_empty() => {
                         let (index, generation, fetched) = joined.context("TxFlow trade recovery task failed")?;
                         for data in self.recovered(index, generation, fetched, trades) {
-                            if self.sender.send(DataEvent::Data(data)).is_err() { return Ok(()); }
+                            if self.sender.send(DataEvent::Data(self.stamps.data(data))).is_err() { return Ok(()); }
                         }
                     }
                     _ = health.tick() => {
@@ -433,7 +435,7 @@ impl Stream {
                         match message {
                             Message::Text(text) => {
                                 for data in self.frame(&text, &demand, &mut session, trades)? {
-                                    if self.sender.send(DataEvent::Data(data)).is_err() { return Ok(()); }
+                                    if self.sender.send(DataEvent::Data(self.stamps.data(data))).is_err() { return Ok(()); }
                                 }
                             }
                             Message::Close(frame) => anyhow::bail!("TxFlow closed connection: {frame:?}"),
@@ -801,6 +803,7 @@ mod tests {
                 cancel: cancel.clone(),
                 connected: Arc::default(),
                 recovery_delay: Duration::ZERO,
+                stamps: Stamps::default(),
             },
             cancel,
         ))

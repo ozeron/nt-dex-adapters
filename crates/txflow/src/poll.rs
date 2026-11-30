@@ -28,6 +28,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    common::Stamps,
     http::TxflowHttpClient,
     parse::{TickSpec, candle_interval},
 };
@@ -61,6 +62,7 @@ pub(crate) struct Poller {
     pub(crate) specs: HashMap<InstrumentId, TickSpec>,
     pub(crate) sender: EventSender<DataEvent>,
     pub(crate) status_every: Duration,
+    pub(crate) stamps: Stamps,
 }
 
 struct BarMark {
@@ -258,7 +260,7 @@ impl Poller {
     }
 
     fn emit(&self, data: Data) {
-        if let Err(error) = self.sender.send(DataEvent::Data(data)) {
+        if let Err(error) = self.sender.send(DataEvent::Data(self.stamps.data(data))) {
             log::debug!("TxFlow poll result dropped: {error}");
         }
     }
@@ -356,6 +358,7 @@ mod tests {
             specs: HashMap::from([(id, spec)]),
             sender: EventSender::from(tx),
             status_every: Duration::from_millis(10),
+            stamps: Stamps::default(),
         };
         let bar_type: BarType = "BTC-USDC.TXFLOW-1-MINUTE-LAST-EXTERNAL"
             .parse()
@@ -425,6 +428,7 @@ mod tests {
             specs: HashMap::from([(id, spec)]),
             sender: EventSender::from(tx),
             status_every: Duration::from_secs(60),
+            stamps: Stamps::default(),
         };
         let bar_type: BarType = "BTC-USDC.TXFLOW-1-MINUTE-LAST-EXTERNAL"
             .parse()
@@ -479,6 +483,7 @@ mod tests {
             specs: HashMap::from([(spec.id, spec)]),
             sender: EventSender::from(tx),
             status_every: Duration::from_secs(60),
+            stamps: Stamps::default(),
         };
         Ok((poller, events, spec))
     }

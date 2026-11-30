@@ -2,18 +2,22 @@
 //! and trade reconciliation against the venue's one-minute `candleSnapshot` statistics.
 //!
 //! - `record-txflow` subscribes trades, quotes, L2 deltas, mark, index and funding per market.
-//! - `replay-txflow` rebuilds each book from the catalog, counts crossed states and sequence gaps
-//!   (a delta batch whose sequence is not the previous plus one; snapshots restart the count),
-//!   then replays every row through a data-only backtest and checks each delivery against it.
+//! - `record-txflow` then requires a book snapshot for every requested market and, for every
+//!   market and feed the actor received, at least as many rows in the catalog as it received.
+//! - `replay-txflow` rebuilds each book from the catalog and fails on any crossed state it can
+//!   verify. Sequence discontinuities (a delta batch whose sequence is not the previous plus one;
+//!   snapshots restart the count) are reported apart, because an empty wire delta leaves no row.
+//!   The recorder stamps every item with a distinct `ts_init` in publication order, so replay
+//!   requires distinct stamps and checks every delivery against the next catalog row in that
+//!   merged order, not per market and type.
 //! - `reconcile-txflow` compares recorded trades per complete minute with the venue's trade count
 //!   `n` and base volume `v` for the same minutes.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    mem::Discriminant,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -56,7 +60,8 @@ use std::ops::Range;
 const DEFAULT_MARKETS: [&str; 2] = ["BTC-USDC", "ETH-USDC"];
 const MINUTE_NS: u64 = 60_000_000_000;
 
-type Expected = HashMap<(InstrumentId, Discriminant<Data>), VecDeque<Data>>;
+type Expected = VecDeque<Data>;
+type FeedCounts = BTreeMap<(InstrumentId, &'static str), u64>;
 
 #[derive(Debug)]
 struct Feeds {
@@ -64,7 +69,20 @@ struct Feeds {
     ids: Vec<InstrumentId>,
     expected: Option<Expected>,
     delivered: Arc<AtomicU64>,
+    per_feed: Arc<Mutex<FeedCounts>>,
     mismatch: Arc<AtomicBool>,
+}
+
+fn kind(data: &Data) -> &'static str {
+    match data {
+        Data::Trade(_) => "trades",
+        Data::Quote(_) => "quotes",
+        Data::BookDeltas(_) => "book batches",
+        Data::MarkPrice(_) => "marks",
+        Data::IndexPrice(_) => "index prices",
+        Data::FundingRate(_) => "funding",
+        _ => "other",
+    }
 }
 
 nautilus_actor!(Feeds);
@@ -80,6 +98,7 @@ impl Feeds {
             ids,
             expected,
             delivered: Arc::default(),
+            per_feed: Arc::default(),
             mismatch: Arc::default(),
         }
     }
@@ -90,6 +109,11 @@ impl Feeds {
             return Err(error);
         }
         self.delivered.fetch_add(1, Ordering::Relaxed);
+        let mut per_feed = self.per_feed.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = per_feed
+            .entry((actual.instrument_id(), kind(actual)))
+            .or_default();
+        *count = count.saturating_add(1);
         Ok(())
     }
 
@@ -98,8 +122,7 @@ impl Feeds {
             return Ok(());
         };
         let row = expected
-            .get_mut(&(actual.instrument_id(), std::mem::discriminant(actual)))
-            .and_then(VecDeque::pop_front)
+            .pop_front()
             .context("unexpected TxFlow event during replay")?;
         anyhow::ensure!(
             row == *actual && row.ts_init() == actual.ts_init() && same_detail(&row, actual),
@@ -248,6 +271,7 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
         .build()?;
     let feeds = Feeds::new(ids.iter().copied().collect(), None);
     let delivered = Arc::clone(&feeds.delivered);
+    let per_feed = Arc::clone(&feeds.per_feed);
     node.add_actor(feeds)?;
     let handle = node.handle();
     let stop = duration.map(|d| {
@@ -266,7 +290,11 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
         crate::record::staged_files(Path::new(&staging))?.is_empty(),
         "unpromoted TxFlow files"
     );
-    verify_recorded_markets(dir, &ids)?;
+    let per_feed = per_feed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    verify_recorded_markets(dir, &ids, &per_feed)?;
     log::info!(
         "TxFlow recorder delivered {} events",
         delivered.load(Ordering::Relaxed)
@@ -274,12 +302,52 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn verify_recorded_markets(dir: &str, wanted: &BTreeSet<InstrumentId>) -> anyhow::Result<()> {
-    let recorded = recording_minutes(&crate::open_catalog(dir))?;
+fn persisted_counts(dir: &str) -> anyhow::Result<(FeedCounts, BTreeMap<InstrumentId, BookCheck>)> {
+    let mut catalog = crate::open_catalog(dir);
+    let mut counts = FeedCounts::new();
+    let mut add = |id: InstrumentId, kind: &'static str| {
+        let count = counts.entry((id, kind)).or_default();
+        *count = count.saturating_add(1);
+    };
+    for trade in catalog.trade_ticks(None, None, None)? {
+        add(trade.instrument_id, "trades");
+    }
+    for quote in catalog.quote_ticks(None, None, None)? {
+        add(quote.instrument_id, "quotes");
+    }
+    for mark in catalog.query::<MarkPriceUpdate>(None, None, None, None, None, true)? {
+        add(mark.instrument_id, "marks");
+    }
+    for index in catalog.query::<IndexPriceUpdate>(None, None, None, None, None, true)? {
+        add(index.instrument_id, "index prices");
+    }
+    for funding in catalog.funding_rates(None, None, None)? {
+        add(funding.instrument_id, "funding");
+    }
+    let (_, books) = check_books(catalog.order_book_deltas(None, None, None)?)?;
+    for (&id, check) in &books {
+        counts.insert((id, "book batches"), u64::try_from(check.batches)?);
+    }
+    Ok((counts, books))
+}
+
+fn verify_recorded_markets(
+    dir: &str,
+    wanted: &BTreeSet<InstrumentId>,
+    delivered: &FeedCounts,
+) -> anyhow::Result<()> {
+    let (persisted, books) = persisted_counts(dir)?;
     for id in wanted {
         anyhow::ensure!(
-            recorded.contains_key(id),
-            "no recorded TxFlow market data for requested {id}"
+            books.get(id).is_some_and(|check| check.snapshots > 0),
+            "no TxFlow book snapshot recorded for requested {id}"
+        );
+    }
+    for (&(id, kind), &received) in delivered {
+        let stored = persisted.get(&(id, kind)).copied().unwrap_or(0);
+        anyhow::ensure!(
+            stored >= received,
+            "TxFlow {id} {kind}: the actor received {received} but the catalog holds {stored}"
         );
     }
     Ok(())
@@ -356,6 +424,34 @@ fn check_books(
     Ok((batches, report))
 }
 
+fn uncrossed(report: &BTreeMap<InstrumentId, BookCheck>) -> anyhow::Result<()> {
+    let crossed: Vec<_> = report
+        .iter()
+        .filter(|(_, check)| check.crossed > 0)
+        .map(|(id, check)| format!("{id} ({})", check.crossed))
+        .collect();
+    anyhow::ensure!(
+        crossed.is_empty(),
+        "TxFlow replay found verified crossed books: {}",
+        crossed.join(", ")
+    );
+    Ok(())
+}
+
+fn publication_order(data: &[Data]) -> anyhow::Result<Expected> {
+    let mut rows: Vec<Data> = data.to_vec();
+    rows.sort_by_key(HasTsInit::ts_init);
+    let ties = rows
+        .windows(2)
+        .filter(|pair| matches!(pair, [a, b] if a.ts_init() == b.ts_init()))
+        .count();
+    anyhow::ensure!(
+        ties == 0,
+        "{ties} TxFlow catalog rows share a ts_init with the row before, so their publication order cannot be verified"
+    );
+    Ok(rows.into())
+}
+
 fn replay_engine(
     instruments: &[nautilus_model::instruments::InstrumentAny],
     data: Vec<Data>,
@@ -417,24 +513,11 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
         "missing TxFlow instrument definitions"
     );
     let mut counts = BTreeMap::<(InstrumentId, &'static str), usize>::new();
-    let mut expected = Expected::new();
     for row in &data {
-        let kind = match row {
-            Data::Trade(_) => "trades",
-            Data::Quote(_) => "quotes",
-            Data::BookDeltas(_) => "book batches",
-            Data::MarkPrice(_) => "marks",
-            Data::IndexPrice(_) => "index prices",
-            Data::FundingRate(_) => "funding",
-            _ => "other",
-        };
-        let count = counts.entry((row.instrument_id(), kind)).or_default();
+        let count = counts.entry((row.instrument_id(), kind(row))).or_default();
         *count = count.saturating_add(1);
-        expected
-            .entry((row.instrument_id(), std::mem::discriminant(row)))
-            .or_default()
-            .push_back(row.clone());
     }
+    let expected = publication_order(&data)?;
     let total = u64::try_from(data.len())?;
     let mut engine = replay_engine(&instruments, data)?;
     let feeds = Feeds::new(ids.iter().copied().collect(), Some(expected));
@@ -456,7 +539,8 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
             check.batches, check.snapshots, check.crossed, check.gaps, check.unchecked
         );
     }
-    println!("replayed and matched {delivered} TxFlow events");
+    uncrossed(&report)?;
+    println!("replayed and matched {delivered} TxFlow events in publication order");
     Ok(())
 }
 
@@ -602,12 +686,105 @@ mod tests {
         });
         catalog.write_data_enum(&marks, None, None, None)?;
         assert_eq!(recording_minutes(&catalog)?.get(&id), Some(&(1..3)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_recording_without_a_snapshot_or_with_a_lost_feed_fails() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
         let path = temp.path().to_str().context("catalog path")?;
-        verify_recorded_markets(path, &BTreeSet::from([id]))?;
-        assert!(
-            verify_recorded_markets(path, &BTreeSet::from([id, instrument_id("BTC-USDC")?]))
-                .is_err()
-        );
+        let catalog = crate::open_catalog(path);
+        let id = instrument_id("ETH-USDC")?;
+        let mark = Data::MarkPrice(MarkPriceUpdate::new(
+            id,
+            Price::from("10"),
+            MINUTE_NS.into(),
+            MINUTE_NS.into(),
+        ));
+        catalog.write_data_enum(&[mark], None, None, None)?;
+        let wanted = BTreeSet::from([id]);
+        let marks_only = FeedCounts::from([((id, "marks"), 1)]);
+        let error = verify_recorded_markets(path, &wanted, &marks_only)
+            .err()
+            .context("a recording without a book snapshot passed")?;
+        assert!(error.to_string().contains("snapshot"));
+        let mut clear = OrderBookDelta::clear(id, 1, 2.into(), 2.into());
+        clear.flags &= !crate::F_LAST;
+        let add = OrderBookDelta::new_checked(
+            id,
+            BookAction::Add,
+            BookOrder::new(OrderSide::Buy, Price::from("9"), Quantity::from("1"), 0),
+            crate::F_LAST,
+            1,
+            2.into(),
+            2.into(),
+        )?;
+        catalog.write_data_enum(
+            &[Data::BookDelta(clear), Data::BookDelta(add)],
+            None,
+            None,
+            None,
+        )?;
+        let delivered = FeedCounts::from([((id, "marks"), 1), ((id, "book batches"), 1)]);
+        verify_recorded_markets(path, &wanted, &delivered)?;
+        let mut lost = delivered;
+        lost.insert((id, "trades"), 3);
+        let error = verify_recorded_markets(path, &wanted, &lost)
+            .err()
+            .context("a lost trade feed passed")?;
+        assert!(error.to_string().contains("trades"));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_requires_the_merged_publication_order() -> anyhow::Result<()> {
+        let id = instrument_id("BTC-USDC")?;
+        let mark = Data::MarkPrice(MarkPriceUpdate::new(
+            id,
+            Price::from("1"),
+            1.into(),
+            1.into(),
+        ));
+        let index = Data::IndexPrice(IndexPriceUpdate::new(
+            id,
+            Price::from("1"),
+            1.into(),
+            2.into(),
+        ));
+        let expected = publication_order(&[index.clone(), mark.clone()])?;
+        let mut feeds = Feeds::new(vec![id], Some(expected));
+        assert!(feeds.check(&index).is_err());
+        let tied = Data::IndexPrice(IndexPriceUpdate::new(
+            id,
+            Price::from("1"),
+            1.into(),
+            1.into(),
+        ));
+        assert!(publication_order(&[mark, tied]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_crossed_book_fails_replay() -> anyhow::Result<()> {
+        let id = instrument_id("BTC-USDC")?;
+        let mut clear = OrderBookDelta::clear(id, 1, 1.into(), 1.into());
+        clear.flags &= !crate::F_LAST;
+        let level = |seq: u64, side, px: &str| {
+            OrderBookDelta::new_checked(
+                id,
+                BookAction::Update,
+                BookOrder::new(side, Price::from(px), Quantity::from("1"), 0),
+                crate::F_LAST,
+                seq,
+                seq.into(),
+                seq.into(),
+            )
+        };
+        let ask = level(1, OrderSide::Sell, "100")?;
+        let bid = level(2, OrderSide::Buy, "101")?;
+        let (_, checks) = check_books(vec![clear, ask, bid])?;
+        assert_eq!(checks.get(&id).map(|check| check.crossed), Some(1));
+        assert!(uncrossed(&checks).is_err());
         Ok(())
     }
 
