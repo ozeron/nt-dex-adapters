@@ -189,6 +189,8 @@ pub(crate) struct Message<'a> {
     #[serde(borrow)]
     pub sequence_number: Option<Text<'a>>,
     #[serde(borrow)]
+    pub prev_sequence_number: Option<Text<'a>>,
+    #[serde(borrow)]
     pub feed: Option<&'a RawValue>,
     #[serde(borrow)]
     pub result: Option<&'a RawValue>,
@@ -204,7 +206,31 @@ pub(crate) struct SubscribeResult<'a> {
     #[serde(borrow, default)]
     pub subs: Vec<&'a str>,
     #[serde(borrow, default)]
-    pub first_sequence_number: Vec<Text<'a>>,
+    pub num_snapshots: Vec<Text<'a>>,
+    #[serde(borrow, default)]
+    pub latest_sequence_number: Vec<Text<'a>>,
+}
+
+impl<'a> SubscribeResult<'a> {
+    pub(crate) fn anchors(&self) -> anyhow::Result<Vec<(&'a str, u64, u64)>> {
+        anyhow::ensure!(
+            self.num_snapshots.len() == self.subs.len()
+                && self.latest_sequence_number.len() == self.subs.len(),
+            "GRVT subscribe reply arrays do not match its subs"
+        );
+        self.subs
+            .iter()
+            .zip(&self.latest_sequence_number)
+            .zip(&self.num_snapshots)
+            .map(|((sub, latest), snapshots)| Ok((*sub, number(*latest)?, number(*snapshots)?)))
+            .collect()
+    }
+}
+
+fn number(text: Text<'_>) -> anyhow::Result<u64> {
+    text.0
+        .parse()
+        .with_context(|| format!("invalid GRVT sequence {text:?}"))
 }
 
 pub(crate) enum Frame<'a> {
@@ -212,6 +238,7 @@ pub(crate) enum Frame<'a> {
         stream: Stream,
         selector: &'a str,
         sequence: u64,
+        prev: u64,
         feed: &'a str,
     },
     Subscribed(SubscribeResult<'a>),
@@ -224,10 +251,11 @@ pub(crate) fn frame(text: &str) -> anyhow::Result<Frame<'_>> {
         message.error.is_none() && message.code.is_none(),
         "GRVT request failed: {text}"
     );
-    if let (Some(stream), Some(selector), Some(sequence), Some(feed)) = (
+    if let (Some(stream), Some(selector), Some(sequence), Some(prev), Some(feed)) = (
         message.stream,
         message.selector,
         message.sequence_number,
+        message.prev_sequence_number,
         message.feed,
     ) {
         let Some(stream) = Stream::from_wire(stream) else {
@@ -236,10 +264,8 @@ pub(crate) fn frame(text: &str) -> anyhow::Result<Frame<'_>> {
         return Ok(Frame::Feed {
             stream,
             selector,
-            sequence: sequence
-                .0
-                .parse()
-                .with_context(|| format!("invalid GRVT sequence {sequence:?}"))?,
+            sequence: number(sequence)?,
+            prev: number(prev)?,
             feed: feed.get(),
         });
     }
@@ -654,14 +680,15 @@ mod tests {
             .context("missing fixture instrument")
     }
 
-    fn feed(raw: &str) -> anyhow::Result<(Stream, u64, String)> {
+    fn feed(raw: &str) -> anyhow::Result<(Stream, u64, u64, String)> {
         match frame(raw)? {
             Frame::Feed {
                 stream,
                 sequence,
+                prev,
                 feed,
                 ..
-            } => Ok((stream, sequence, feed.to_owned())),
+            } => Ok((stream, sequence, prev, feed.to_owned())),
             _ => anyhow::bail!("not a feed frame"),
         }
     }
@@ -705,30 +732,28 @@ mod tests {
         let Frame::Subscribed(result) = frame(&ack)? else {
             anyhow::bail!("expected subscribe ack")
         };
-        let index = result
-            .subs
-            .iter()
-            .position(|sub| *sub == "SOL_USDT_Perp@100")
+        let (_, latest, snapshots) = result
+            .anchors()?
+            .into_iter()
+            .find(|(sub, _, _)| *sub == "SOL_USDT_Perp@100")
             .context("SOL not acknowledged")?;
-        let first: u64 = result
-            .first_sequence_number
-            .get(index)
-            .context("missing first sequence")?
-            .0
-            .parse()?;
+        assert_eq!(snapshots, 1);
         let (received, raw) = lines.next().context("missing snapshot")?;
-        let (stream, sequence, body) = feed(&raw)?;
-        assert_eq!((stream, sequence), (Stream::Book, 0));
+        let (stream, sequence, prev, body) = feed(&raw)?;
+        assert_eq!((stream, sequence, prev), (Stream::Book, 0, 0));
         let book: WireBook = serde_json::from_str(&body)?;
-        let snapshot = book.snapshot(spec, first - 1, received)?;
+        let snapshot = book.snapshot(spec, latest, received)?;
         let clear = snapshot.deltas.first().context("missing clear")?;
         assert_eq!(clear.action, BookAction::Clear);
         assert_eq!(snapshot.deltas.len(), book.levels() + 1);
         assert!(snapshot.deltas.iter().all(|d| d.flags & F_SNAPSHOT != 0));
         let mut deletes = 0;
-        for (expected, (received, raw)) in (first..).zip(lines) {
-            let (_, sequence, body) = feed(&raw)?;
-            assert_eq!(sequence, expected);
+        let mut last = latest;
+        for (received, raw) in lines {
+            let (_, sequence, prev, body) = feed(&raw)?;
+            assert_eq!(prev, last, "global sequence chain");
+            assert!(sequence > last);
+            last = sequence;
             let wire: WireBook = serde_json::from_str(&body)?;
             let batch = wire
                 .update(spec, sequence, received)?
@@ -750,7 +775,7 @@ mod tests {
         let spec = spec("ETH_USDT_Perp")?;
         let mut keys = Vec::new();
         for (received, raw) in rows(include_str!("../test_data/trade-ETH.jsonl"))? {
-            let Ok((_, _, body)) = feed(&raw) else {
+            let Ok((_, _, _, body)) = feed(&raw) else {
                 continue;
             };
             let wire: WireTrade = serde_json::from_str(&body)?;
@@ -778,7 +803,7 @@ mod tests {
         let mut quotes = 0;
         let mut marks = 0;
         for (received, raw) in rows(include_str!("../test_data/mini-BTC.jsonl"))? {
-            let Ok((_, sequence, body)) = feed(&raw) else {
+            let Ok((_, sequence, _, body)) = feed(&raw) else {
                 continue;
             };
             for data in state.apply(&body, sequence == 0, spec, wanted, received)? {
@@ -810,7 +835,7 @@ mod tests {
             .into_iter()
             .find(|(_, raw)| raw.contains("\"sequence_number\":\"0\""))
             .context("missing ticker snapshot")?;
-        let (_, _, body) = feed(&raw)?;
+        let (_, _, _, body) = feed(&raw)?;
         let update = state
             .apply(&body, true, spec, received)?
             .context("missing funding")?;

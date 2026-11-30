@@ -2,7 +2,8 @@
 //!
 //! - `record-grvt` streams full-depth books, trades, quotes, mark/index and funding into a catalog.
 //! - `check_books` rebuilds each book from its first snapshot, accepts a fresh Clear after a
-//!   reconnect, and fails on crossed books, non-increasing sequences or updates before a snapshot.
+//!   resubscription, and fails on crossed books, updates before a snapshot, or sequences that do
+//!   not increase. A resubscription snapshot may repeat the last sequence when nothing changed.
 //! - `reconcile` compares catalog trades with `trade_history` IDs and kline trade counts for every
 //!   whole minute inside the recorded window.
 
@@ -166,7 +167,8 @@ pub(crate) fn check_books(
         anyhow::ensure!(
             last_sequence
                 .insert(id, deltas.sequence)
-                .is_none_or(|previous| previous < deltas.sequence),
+                .is_none_or(|previous| previous < deltas.sequence
+                    || (snapshot && previous == deltas.sequence)),
             "GRVT book sequence did not increase for {id} at {}",
             deltas.sequence
         );
