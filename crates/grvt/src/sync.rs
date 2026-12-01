@@ -17,6 +17,9 @@
 //!   before it completes does not establish the watermark; the next complete one seeds it instead,
 //!   so pre-subscription history is never published. The caller only offers trades that passed
 //!   validation, so a rejected payload never moves the watermark.
+//! - Recovery can still leave a hole, which `gap` reports once per snapshot: prints between an
+//!   interrupted first snapshot and the complete one that seeds the watermark, or an outage longer
+//!   than the snapshot, seen as a recovery snapshot with trades that are all above the watermark.
 
 use crate::parse::TradeKey;
 
@@ -86,33 +89,63 @@ impl Selector {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TradeGap {
+    InterruptedSeed,
+    NoOverlap { after: TradeKey, first: TradeKey },
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TradeWatermark {
     last: Option<TradeKey>,
     established: bool,
     seed: Option<TradeKey>,
+    interrupted: bool,
+    recovery: Option<(TradeKey, Option<TradeKey>, bool)>,
+    gap: Option<TradeGap>,
 }
 
 impl TradeWatermark {
     pub(crate) fn subscribed(&mut self) {
+        self.interrupted |= !self.established && self.seed.is_some();
         self.seed = None;
+        self.recovery = self
+            .last
+            .filter(|_| self.established)
+            .map(|last| (last, None, false));
     }
 
     pub(crate) fn snapshot(&mut self, key: Option<TradeKey>, complete: bool) -> bool {
         let mut publish = false;
         if let Some(key) = key {
             if self.established {
+                if let Some((after, first, overlap)) = &mut self.recovery {
+                    *overlap |= key <= *after;
+                    first.get_or_insert(key);
+                }
                 publish = self.last.is_none_or(|last| key > last);
                 self.raise(key);
             } else {
                 self.seed = Some(self.seed.map_or(key, |seed| seed.max(key)));
             }
         }
-        if complete && !self.established {
-            self.established = true;
-            self.last = self.seed.take();
+        if complete {
+            if !self.established {
+                self.established = true;
+                self.last = self.seed.take();
+                if std::mem::take(&mut self.interrupted) {
+                    self.gap = Some(TradeGap::InterruptedSeed);
+                }
+            } else if let Some((after, Some(first), false)) = self.recovery.take() {
+                self.gap = Some(TradeGap::NoOverlap { after, first });
+            }
+            self.recovery = None;
         }
         publish
+    }
+
+    pub(crate) fn gap(&mut self) -> Option<TradeGap> {
+        self.gap.take()
     }
 
     pub(crate) fn live(&mut self, key: TradeKey) -> bool {
@@ -221,9 +254,40 @@ mod tests {
         assert!(!trades.snapshot(Some((5, 1)), false));
         trades.subscribed();
         assert!(!trades.snapshot(Some((6, 1)), false));
+        assert_eq!(trades.gap(), None);
         assert!(!trades.snapshot(Some((8, 1)), true));
+        assert_eq!(trades.gap(), Some(TradeGap::InterruptedSeed));
+        assert_eq!(trades.gap(), None, "reported once");
         assert!(!trades.live((8, 1)));
         assert!(trades.live((9, 1)));
+    }
+
+    #[test]
+    fn recovery_snapshot_without_overlap_reports_a_hole() {
+        let mut trades = TradeWatermark::default();
+        trades.subscribed();
+        assert!(!trades.snapshot(Some((10, 1)), true));
+        trades.subscribed();
+        assert!(!trades.snapshot(Some((9, 1)), false));
+        assert!(trades.snapshot(Some((11, 1)), true));
+        assert_eq!(
+            trades.gap(),
+            None,
+            "the snapshot reached back to the watermark"
+        );
+        trades.subscribed();
+        assert!(trades.snapshot(Some((20, 1)), false));
+        assert!(trades.snapshot(Some((21, 1)), true));
+        assert_eq!(
+            trades.gap(),
+            Some(TradeGap::NoOverlap {
+                after: (11, 1),
+                first: (20, 1)
+            })
+        );
+        trades.subscribed();
+        assert!(!trades.snapshot(None, true));
+        assert_eq!(trades.gap(), None, "an empty snapshot proves nothing");
     }
 
     #[test]

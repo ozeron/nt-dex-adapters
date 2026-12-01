@@ -1,8 +1,9 @@
 //! Anonymous GRVT `full/v1` REST client: instruments, book snapshots and paged history.
 //! History pages walk backwards from `end` with the venue cursor until `start` or `limit`. A page
-//! whose rows were all filtered out (for example the open candle) still follows its cursor; a
-//! repeated cursor, an empty page or a row older than `start` ends the walk. Bars requested by
-//! close time query the venue by open time one interval earlier.
+//! whose rows were all filtered out (for example the open candle) still follows its cursor; an
+//! empty page or a row older than `start` ends the walk. A cursor repeated before the request is
+//! satisfied fails it rather than returning partial history. Bars requested by close time query
+//! the venue by open time one interval earlier.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -131,12 +132,11 @@ impl GrvtHttpClient {
                 }
             }
             match page.next {
-                Some(cursor)
-                    if rows.len() < wanted
-                        && page.raw > 0
-                        && !older
-                        && cursors.insert(cursor.clone()) =>
-                {
+                Some(cursor) if rows.len() < wanted && page.raw > 0 && !older => {
+                    anyhow::ensure!(
+                        cursors.insert(cursor.clone()),
+                        "GRVT {path} repeated cursor {cursor} before the history was complete"
+                    );
                     body.insert("cursor".into(), json!(cursor));
                 }
                 _ => break,
@@ -347,6 +347,25 @@ mod tests {
             1,
             "limit 1 must skip the open candle and follow the cursor"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_cursor_fails_instead_of_returning_partial_history() -> anyhow::Result<()> {
+        let (base, _) = mock(|_, body| {
+            let n = if body.get("cursor").is_none() { 2 } else { 1 };
+            json!({"result": [{"event_time": (T0 + n).to_string(), "instrument": "BTC_USDT_Perp",
+                "is_taker_buyer": true, "size": "0.001", "price": "100.0",
+                "trade_id": format!("{n}-1")}], "next": "same"})
+        })
+        .await?;
+        let http = GrvtHttpClient::new(&base, 5)?;
+        let error = http
+            .trades(spec("BTC_USDT_Perp")?, None, None, Some(3))
+            .await
+            .err()
+            .context("a cursor cycle returned partial history")?;
+        assert!(error.to_string().contains("repeated cursor"), "{error}");
         Ok(())
     }
 

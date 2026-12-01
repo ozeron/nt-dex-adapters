@@ -72,7 +72,7 @@ struct Envelope<T> {
     result: T,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Listing {
     pub instrument: InstrumentAny,
     pub spec: TickSpec,
