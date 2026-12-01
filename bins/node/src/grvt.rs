@@ -72,7 +72,7 @@ const EVIDENCE: &str = "grvt-evidence.json";
 const FAILED_EVIDENCE: &str = "grvt-evidence.failed.json";
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
-const SCAN_CHUNK_ROWS: usize = 100_000;
+const SCAN_CHUNK_ROWS: usize = 10_000;
 const RECONCILE_CONCURRENCY: usize = 3;
 const REQUIRED: [Stream; 5] = [
     Stream::Books,
