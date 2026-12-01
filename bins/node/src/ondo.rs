@@ -524,13 +524,6 @@ fn verify_recording(
     Ok(())
 }
 
-fn book_batches(venue: &str, rows: Vec<OrderBookDelta>) -> anyhow::Result<Vec<OrderBookDeltas>> {
-    if venue == nt_dex_grvt::GRVT {
-        return crate::grvt::check_books(rows);
-    }
-    check_books(rows)
-}
-
 fn check_books(rows: Vec<OrderBookDelta>) -> anyhow::Result<Vec<OrderBookDeltas>> {
     let mut pending = HashMap::<InstrumentId, Vec<OrderBookDelta>>::new();
     let mut books = HashMap::new();
@@ -731,8 +724,8 @@ pub(crate) fn replay_venue(dir: &str, venue: &str) -> anyhow::Result<()> {
     let mut catalog = crate::open_catalog(dir);
     let trades = catalog.trade_ticks(None, None, None)?;
     let quotes = catalog.quote_ticks(None, None, None)?;
-    let books = book_batches(venue, catalog.order_book_deltas(None, None, None)?)?;
-    let reference = if venue == nt_dex_qfex::QFEX || venue == nt_dex_grvt::GRVT {
+    let books = check_books(catalog.order_book_deltas(None, None, None)?)?;
+    let reference = if venue == nt_dex_qfex::QFEX {
         crate::qfex::reference::read(&mut catalog)?
     } else {
         Vec::new()

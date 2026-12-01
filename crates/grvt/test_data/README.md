@@ -9,3 +9,4 @@ Captured from GRVT mainnet on 2026-11-29 between 20:11 and 20:25 UTC, except whe
 - `mini-BTC.jsonl`: `v1.mini.d@0` (raw rate). A full snapshot is followed by deltas that carry only the changed fields, for example a bare `best_bid_size`.
 - `ticker-SOL.jsonl`: `v1.ticker.d@1000`. The snapshot includes `funding_rate` (`"0.01"`, in percentage points), `next_funding_time` and the undocumented `funding_interval_hours`, `status` and `session`.
 - `rest-book-BTC.jsonl`, `rest-kline-BTC.jsonl`, `rest-trade-history-BTC.jsonl`, `rest-funding-BTC.jsonl`: `full/v1/book` (depth 10), `full/v1/kline` (`CI_1_M`, `TRADE`; the newest row is the open candle), `full/v1/trade_history` and `full/v1/funding`. Each row also stores the request body in `request`.
+- `selector-cases.jsonl`: subscription sequencing cases (requested, acknowledged, step and the expected result). `sync.rs` and `scripts/test_capture_grvt.py` both run them, so the adapter and the capture script follow the same rules.

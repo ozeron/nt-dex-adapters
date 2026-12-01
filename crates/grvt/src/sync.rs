@@ -324,6 +324,58 @@ mod tests {
 }
 
 #[cfg(test)]
+mod shared_cases {
+    use anyhow::Context;
+    use serde_json::Value;
+
+    use super::{Selector, Step};
+
+    fn number(op: &[Value], index: usize) -> anyhow::Result<u64> {
+        op.get(index)
+            .and_then(Value::as_u64)
+            .with_context(|| format!("op {op:?} argument {index}"))
+    }
+
+    #[test]
+    fn selector_matches_the_cases_shared_with_the_capture_script() -> anyhow::Result<()> {
+        let mut ops = 0;
+        for line in include_str!("../test_data/selector-cases.jsonl").lines() {
+            let case: Value = serde_json::from_str(line)?;
+            let name = case.get("case").and_then(Value::as_str).context("case")?;
+            let mut selector = Selector::default();
+            for op in case.get("ops").and_then(Value::as_array).context("ops")? {
+                let op = op.as_array().context("op")?;
+                match op.first().and_then(Value::as_str) {
+                    Some("requested") => selector.requested(number(op, 1)?),
+                    Some("acknowledged") => {
+                        let expected = op.get(4).and_then(Value::as_bool).context("expected")?;
+                        let got =
+                            selector.acknowledged(number(op, 1)?, number(op, 2)?, number(op, 3)?);
+                        anyhow::ensure!(got == expected, "{name}: {op:?} gave {got}");
+                    }
+                    Some("step") => {
+                        let expected = match op.get(3).and_then(Value::as_str) {
+                            Some("snapshot") => Step::Snapshot { complete: false },
+                            Some("snapshot_complete") => Step::Snapshot { complete: true },
+                            Some("deliver") => Step::Deliver,
+                            Some("skip") => Step::Skip,
+                            Some("gap") => Step::Gap,
+                            other => anyhow::bail!("{name}: unknown step {other:?}"),
+                        };
+                        let got = selector.step(number(op, 1)?, number(op, 2)?);
+                        anyhow::ensure!(got == expected, "{name}: {op:?} gave {got:?}");
+                    }
+                    other => anyhow::bail!("{name}: unknown op {other:?}"),
+                }
+                ops += 1;
+            }
+        }
+        anyhow::ensure!(ops > 50, "only {ops} shared selector ops");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod captured {
     use anyhow::Context;
     use serde_json::Value;
