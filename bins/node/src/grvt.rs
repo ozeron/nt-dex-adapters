@@ -2,7 +2,11 @@
 //! reconciliation.
 //!
 //! - `record-grvt` streams full-depth books, trades, quotes, mark/index and funding into a catalog.
-//!   A recorder actor counts every live delivery per instrument and stream. Trades, quotes, marks,
+//!   A recorder actor drives the subscriptions, and its bus taps count every delivery per
+//!   instrument and stream. The taps subscribe to every data topic on the message bus exactly like
+//!   the kernel's catalog writer and stay subscribed until the node is disposed, so they see the
+//!   same rows the writer does even while the node shuts down (an actor stops handling data once it
+//!   stops running, but the writer does not). Trades, quotes, marks,
 //!   index and funding each fold into an order-independent digest (wrapping sum of per-row FNV-1a
 //!   over the economic fields with their precisions, `ts_event` and `ts_init`), because rows with
 //!   equal `ts_init` may reach the catalog in another order. Book batches fold in order (sequence,
@@ -19,9 +23,11 @@
 //! - `BookCheck` rebuilds each book from its first snapshot, accepts a fresh Clear after a
 //!   resubscription, and fails on crossed books, updates before a snapshot, or sequences that do
 //!   not increase. A resubscription snapshot may repeat the last sequence when nothing changed.
-//! - `replay-grvt` requires `grvt-evidence.json`, applies `verify` to the catalog, and then replays
-//!   it through a backtest. `check_books` hands the backtest the verified deltas as batches; it
-//!   checks their framing and sequence order again but does not rebuild the books a second time.
+//! - `replay-grvt` requires `grvt-evidence.json` and applies `verify` to the catalog. It then
+//!   replays the catalog through a streaming backtest in `REPLAY_WINDOW_NS` windows of `ts_init`
+//!   (a book batch shares one `ts_init`, so no window splits one), so memory is bounded by a
+//!   window rather than the recording. The recorder actor and its bus taps count what the
+//!   backtest delivers, and that must `verify` against the evidence too.
 //! - `reconcile-grvt` applies `verify` first, which guarantees books for every recorded instrument
 //!   and no data for any other, and keeps the trades it read. The instruments and the window come
 //!   from the evidence: the whole minutes inside the book coverage every requested instrument
@@ -42,24 +48,40 @@ use std::{
 
 use anyhow::Context;
 use log::LevelFilter;
+use nautilus_backtest::{
+    config::{BacktestEngineConfig, SimulatedVenueConfig},
+    engine::BacktestEngine,
+};
 use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
     enums::Environment,
     logging::logger::LoggerConfig,
+    msgbus::{
+        MStr, TypedHandler, subscribe_book_deltas, subscribe_funding_rates, subscribe_index_prices,
+        subscribe_mark_prices, subscribe_quotes, subscribe_trades, unsubscribe_book_deltas,
+        unsubscribe_funding_rates, unsubscribe_index_prices, unsubscribe_mark_prices,
+        unsubscribe_quotes, unsubscribe_trades,
+    },
     nautilus_actor,
 };
 use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_MINUTE};
+use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_live::node::LiveNode;
 use nautilus_model::{
     data::{
-        DataBatch, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, NautilusDataType,
+        Data, DataBatch, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, NautilusDataType,
         OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
     },
-    enums::{AggressorSide, BookAction, BookType, OrderSide},
-    identifiers::{ActorId, ClientId, InstrumentId, TraderId},
+    enums::{AccountType, AggressorSide, BookAction, BookType, OmsType, OrderSide},
+    identifiers::{ActorId, ClientId, InstrumentId, TraderId, Venue},
+    instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
+    types::{Currency, Money},
 };
-use nautilus_persistence::catalog::{traits::CatalogReader, types::CatalogQuery};
+use nautilus_persistence::{
+    backend::parquet::catalog::ParquetDataCatalog,
+    catalog::{traits::CatalogReader, types::CatalogQuery},
+};
 use nt_dex_grvt::{
     GRVT, config::GrvtDataClientConfig, factories::GrvtDataClientFactory, http::GrvtHttpClient,
     instrument_id, parse::TickSpec, rest::BarWindow,
@@ -73,6 +95,7 @@ const FAILED_EVIDENCE: &str = "grvt-evidence.failed.json";
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 const SCAN_CHUNK_ROWS: usize = 10_000;
+const REPLAY_WINDOW_NS: u64 = 15 * NANOSECONDS_IN_MINUTE;
 const RECONCILE_CONCURRENCY: usize = 3;
 const REQUIRED: [Stream; 5] = [
     Stream::Books,
@@ -322,17 +345,94 @@ fn times(hash: u64, ts_event: UnixNanos, ts_init: UnixNanos) -> u64 {
     )
 }
 
+type Live = Arc<Mutex<BTreeMap<InstrumentId, Counts>>>;
+
+fn tap<T: 'static>(
+    live: &Live,
+    id: impl Fn(&T) -> InstrumentId + 'static,
+    add: impl Fn(&mut Counts, &T) + 'static,
+) -> TypedHandler<T> {
+    let live = Arc::clone(live);
+    TypedHandler::from(move |value: &T| match live.lock() {
+        Ok(mut counts) => add(counts.entry(id(value)).or_default(), value),
+        Err(_) => log::error!("GRVT evidence lock poisoned"),
+    })
+}
+
+struct Taps {
+    trades: TypedHandler<TradeTick>,
+    quotes: TypedHandler<QuoteTick>,
+    deltas: TypedHandler<OrderBookDeltas>,
+    marks: TypedHandler<MarkPriceUpdate>,
+    index: TypedHandler<IndexPriceUpdate>,
+    funding: TypedHandler<FundingRateUpdate>,
+}
+
+impl std::fmt::Debug for Taps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Taps")
+    }
+}
+
+impl Taps {
+    fn subscribe(live: &Live) -> Self {
+        let taps = Self {
+            trades: tap(live, |v: &TradeTick| v.instrument_id, Counts::add_trade),
+            quotes: tap(live, |v: &QuoteTick| v.instrument_id, Counts::add_quote),
+            deltas: tap(
+                live,
+                |v: &OrderBookDeltas| v.instrument_id,
+                Counts::add_batch,
+            ),
+            marks: tap(
+                live,
+                |v: &MarkPriceUpdate| v.instrument_id,
+                Counts::add_mark,
+            ),
+            index: tap(
+                live,
+                |v: &IndexPriceUpdate| v.instrument_id,
+                Counts::add_index,
+            ),
+            funding: tap(
+                live,
+                |v: &FundingRateUpdate| v.instrument_id,
+                Counts::add_funding,
+            ),
+        };
+        let all = MStr::pattern("*");
+        subscribe_trades(all, taps.trades.clone(), None);
+        subscribe_quotes(all, taps.quotes.clone(), None);
+        subscribe_book_deltas(all, taps.deltas.clone(), None);
+        subscribe_mark_prices(all, taps.marks.clone(), None);
+        subscribe_index_prices(all, taps.index.clone(), None);
+        subscribe_funding_rates(all, taps.funding.clone(), None);
+        taps
+    }
+
+    fn unsubscribe(&self) {
+        let all = MStr::pattern("*");
+        unsubscribe_trades(all, &self.trades);
+        unsubscribe_quotes(all, &self.quotes);
+        unsubscribe_book_deltas(all, &self.deltas);
+        unsubscribe_mark_prices(all, &self.marks);
+        unsubscribe_index_prices(all, &self.index);
+        unsubscribe_funding_rates(all, &self.funding);
+    }
+}
+
 #[derive(Debug)]
 struct Recorder {
     core: DataActorCore,
     ids: Vec<InstrumentId>,
-    evidence: Arc<Mutex<BTreeMap<InstrumentId, Counts>>>,
+    live: Live,
+    taps: Option<Taps>,
 }
 
 nautilus_actor!(Recorder);
 
 impl Recorder {
-    fn new(ids: Vec<InstrumentId>, evidence: Arc<Mutex<BTreeMap<InstrumentId, Counts>>>) -> Self {
+    fn new(ids: Vec<InstrumentId>, live: Live) -> Self {
         Self {
             core: DataActorCore::new(DataActorConfig {
                 actor_id: Some(ActorId::from("GRVT-RECORDER")),
@@ -340,22 +440,17 @@ impl Recorder {
                 log_commands: false,
             }),
             ids,
-            evidence,
+            live,
+            taps: None,
         }
-    }
-
-    fn count(&self, id: InstrumentId, add: impl FnOnce(&mut Counts)) -> anyhow::Result<()> {
-        let mut evidence = self
-            .evidence
-            .lock()
-            .map_err(|_| anyhow::anyhow!("GRVT evidence lock poisoned"))?;
-        add(evidence.entry(id).or_default());
-        Ok(())
     }
 }
 
 impl DataActor for Recorder {
     fn on_start(&mut self) -> anyhow::Result<()> {
+        if self.taps.is_none() {
+            self.taps = Some(Taps::subscribe(&self.live));
+        }
         let client = Some(ClientId::new(GRVT));
         let ids = self.ids.clone();
         self.subscribe_trades(ids.clone(), client, None);
@@ -386,28 +481,11 @@ impl DataActor for Recorder {
         Ok(())
     }
 
-    fn on_trade(&mut self, value: &TradeTick) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| c.add_trade(value))
-    }
-
-    fn on_quote(&mut self, value: &QuoteTick) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| c.add_quote(value))
-    }
-
-    fn on_book_deltas(&mut self, value: &OrderBookDeltas) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| c.add_batch(value))
-    }
-
-    fn on_mark_price(&mut self, value: &MarkPriceUpdate) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| c.add_mark(value))
-    }
-
-    fn on_index_price(&mut self, value: &IndexPriceUpdate) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| c.add_index(value))
-    }
-
-    fn on_funding_rate(&mut self, value: &FundingRateUpdate) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| c.add_funding(value))
+    fn on_dispose(&mut self) -> anyhow::Result<()> {
+        if let Some(taps) = self.taps.take() {
+            taps.unsubscribe();
+        }
+        Ok(())
     }
 }
 
@@ -498,22 +576,15 @@ fn finish_books(checks: HashMap<InstrumentId, BookCheck>) -> anyhow::Result<()> 
     Ok(())
 }
 
-pub(crate) fn check_books(rows: Vec<OrderBookDelta>) -> anyhow::Result<Vec<OrderBookDeltas>> {
-    let mut checks = HashMap::<InstrumentId, BookCheck>::new();
-    let mut batches = Vec::new();
-    for row in rows {
-        if let Some(batch) = checks.entry(row.instrument_id).or_default().frame(row)? {
-            batches.push(batch);
-        }
-    }
-    finish_books(checks)?;
-    Ok(batches)
-}
-
 #[derive(Debug, Default)]
 struct Scan {
     counts: BTreeMap<InstrumentId, Counts>,
     trades: Vec<TradeTick>,
+    span: Option<Span>,
+}
+
+fn widen(span: &mut Option<Span>, ts: UnixNanos) {
+    *span = Some(span.map_or((ts, ts), |(first, last)| (first.min(ts), last.max(ts))));
 }
 
 fn scan(dir: &str, chunk_rows: usize, keep_trades: bool) -> anyhow::Result<Scan> {
@@ -531,11 +602,12 @@ fn scan(dir: &str, chunk_rows: usize, keep_trades: bool) -> anyhow::Result<Scan>
         let query = CatalogQuery::new(data_type.clone());
         let mut session = catalog.query_batch_session(&query, Some(chunk_rows))?;
         while let Some(chunk) = session.next_batch()? {
-            let counts = &mut result.counts;
+            let (counts, span) = (&mut result.counts, &mut result.span);
             match chunk {
                 DataBatch::Trade(rows) => {
                     for row in rows.iter() {
                         counts.entry(row.instrument_id).or_default().add_trade(row);
+                        widen(span, row.ts_init);
                     }
                     if keep_trades {
                         result.trades.extend_from_slice(&rows);
@@ -544,16 +616,19 @@ fn scan(dir: &str, chunk_rows: usize, keep_trades: bool) -> anyhow::Result<Scan>
                 DataBatch::Quote(rows) => {
                     for row in rows.iter() {
                         counts.entry(row.instrument_id).or_default().add_quote(row);
+                        widen(span, row.ts_init);
                     }
                 }
                 DataBatch::MarkPrice(rows) => {
                     for row in rows.iter() {
                         counts.entry(row.instrument_id).or_default().add_mark(row);
+                        widen(span, row.ts_init);
                     }
                 }
                 DataBatch::IndexPrice(rows) => {
                     for row in rows.iter() {
                         counts.entry(row.instrument_id).or_default().add_index(row);
+                        widen(span, row.ts_init);
                     }
                 }
                 DataBatch::FundingRate(rows) => {
@@ -562,11 +637,13 @@ fn scan(dir: &str, chunk_rows: usize, keep_trades: bool) -> anyhow::Result<Scan>
                             .entry(row.instrument_id)
                             .or_default()
                             .add_funding(row);
+                        widen(span, row.ts_init);
                     }
                 }
                 DataBatch::BookDelta(rows) => {
                     for &row in rows.iter() {
                         let id = row.instrument_id;
+                        widen(span, row.ts_init);
                         let check = books.entry(id).or_default();
                         if let Some(batch) = check.frame(row)? {
                             check.rebuild(&batch)?;
@@ -745,13 +822,132 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
     finish_recording(dir, &evidence)
 }
 
-fn verify_replay(dir: &str) -> anyhow::Result<()> {
-    verify_catalog(dir, &Evidence::read(dir)?, false).map(drop)
+type Span = (UnixNanos, UnixNanos);
+
+fn verify_replay(dir: &str) -> anyhow::Result<(Evidence, Span)> {
+    let evidence = Evidence::read(dir)?;
+    let scanned = scan(dir, SCAN_CHUNK_ROWS, false)?;
+    verify(&evidence, &scanned.counts)?;
+    Ok((evidence, scanned.span.context("empty GRVT catalog")?))
+}
+
+fn window(
+    catalog: &mut ParquetDataCatalog,
+    (from, to): (UnixNanos, UnixNanos),
+    books: &mut HashMap<InstrumentId, BookCheck>,
+) -> anyhow::Result<Vec<Data>> {
+    let mut data = Vec::new();
+    for data_type in [
+        NautilusDataType::TradeTick,
+        NautilusDataType::QuoteTick,
+        NautilusDataType::MarkPriceUpdate,
+        NautilusDataType::IndexPriceUpdate,
+        NautilusDataType::FundingRateUpdate,
+        NautilusDataType::OrderBookDelta,
+    ] {
+        let mut query = CatalogQuery::new(data_type.clone());
+        query.start = Some(from);
+        query.end = Some(to);
+        let mut session = catalog.query_batch_session(&query, Some(SCAN_CHUNK_ROWS))?;
+        while let Some(chunk) = session.next_batch()? {
+            match chunk {
+                DataBatch::Trade(rows) => data.extend(rows.iter().copied().map(Data::Trade)),
+                DataBatch::Quote(rows) => data.extend(rows.iter().copied().map(Data::Quote)),
+                DataBatch::MarkPrice(rows) => {
+                    data.extend(rows.iter().copied().map(Data::MarkPrice));
+                }
+                DataBatch::IndexPrice(rows) => {
+                    data.extend(rows.iter().copied().map(Data::IndexPrice));
+                }
+                DataBatch::FundingRate(rows) => {
+                    data.extend(rows.iter().copied().map(Data::FundingRate));
+                }
+                DataBatch::BookDelta(rows) => {
+                    for &row in rows.iter() {
+                        let check = books.entry(row.instrument_id).or_default();
+                        if let Some(batch) = check.frame(row)? {
+                            data.push(Data::BookDeltas(Box::new(batch)));
+                        }
+                    }
+                }
+                _ => anyhow::bail!("GRVT catalog query for {data_type} returned another type"),
+            }
+        }
+    }
+    Ok(data)
+}
+
+fn replay_engine(instruments: &[InstrumentAny]) -> anyhow::Result<BacktestEngine> {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::builder().build())?;
+    engine.add_venue(
+        SimulatedVenueConfig::builder()
+            .venue(Venue::new(GRVT))
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L2_MBP)
+            .starting_balances(vec![Money::new(1_000_000.0, Currency::USD())])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .trade_execution(false)
+            .build()?,
+    )?;
+    for instrument in instruments {
+        engine.add_instrument(instrument)?;
+    }
+    Ok(engine)
 }
 
 pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
-    verify_replay(dir)?;
-    crate::ondo::replay_venue(dir, GRVT)
+    let (evidence, (first, last)) = verify_replay(dir)?;
+    let mut catalog = crate::open_catalog(dir);
+    let instruments: Vec<_> = catalog
+        .query_instruments(None)?
+        .into_iter()
+        .filter(|item| evidence.instruments.contains(&item.id()))
+        .collect();
+    anyhow::ensure!(
+        instruments.len() == evidence.instruments.len(),
+        "missing GRVT instrument definitions"
+    );
+    let mut engine = replay_engine(&instruments)?;
+    let delivered = Live::default();
+    engine.add_actor(Recorder::new(
+        evidence.instruments.iter().copied().collect(),
+        Arc::clone(&delivered),
+    ))?;
+    let mut books = HashMap::new();
+    let mut from = first.as_u64();
+    while from <= last.as_u64() {
+        let to = from.saturating_add(REPLAY_WINDOW_NS - 1).min(last.as_u64());
+        let data = window(&mut catalog, (from.into(), to.into()), &mut books)?;
+        if !data.is_empty() {
+            engine.add_data(data, None, true, true)?;
+            engine.run(None, None, None, true)?;
+            engine.clear_data();
+        }
+        from = to.saturating_add(1);
+        if to == u64::MAX {
+            break;
+        }
+    }
+    engine.end()?;
+    finish_books(books)?;
+    let delivered = delivered
+        .lock()
+        .map_err(|_| anyhow::anyhow!("GRVT evidence lock poisoned"))?
+        .clone();
+    verify(&evidence, &delivered).context("GRVT backtest delivered other data than the catalog")?;
+    let total = |pick: fn(&Counts) -> u64| delivered.values().map(pick).sum::<u64>();
+    log::info!(
+        "Replayed {} trades, {} quotes, {} book batches, {} marks, {} index prices and {} \
+         funding updates through a streaming backtest",
+        total(|c| c.trades.rows),
+        total(|c| c.quotes.rows),
+        total(|c| c.books.batches),
+        total(|c| c.marks.rows),
+        total(|c| c.index.rows),
+        total(|c| c.funding.rows),
+    );
+    Ok(())
 }
 
 fn minute(ts: UnixNanos) -> u64 {
@@ -768,13 +964,13 @@ fn whole_minutes(evidence: &Evidence) -> anyhow::Result<Range<u64>> {
     Ok(minutes)
 }
 
-type Venue = (Vec<TradeTick>, HashMap<u64, u64>);
+type VenueHistory = (Vec<TradeTick>, HashMap<u64, u64>);
 
 async fn fetch(
     http: GrvtHttpClient,
     spec: TickSpec,
     (from, to): (UnixNanos, UnixNanos),
-) -> anyhow::Result<(InstrumentId, Venue)> {
+) -> anyhow::Result<(InstrumentId, VenueHistory)> {
     let bar_type = format!("{}-1-MINUTE-LAST-EXTERNAL", spec.id).parse()?;
     let (trades, candles) = tokio::try_join!(
         http.trades(spec, Some(from), Some(to), None),
@@ -1581,6 +1777,23 @@ mod tests {
         )
     }
 
+    fn framed(rows: Vec<OrderBookDelta>) -> anyhow::Result<usize> {
+        let mut books = HashMap::<InstrumentId, BookCheck>::new();
+        let mut batches = 0_usize;
+        for row in rows {
+            if books
+                .entry(row.instrument_id)
+                .or_default()
+                .frame(row)?
+                .is_some()
+            {
+                batches = batches.saturating_add(1);
+            }
+        }
+        finish_books(books)?;
+        Ok(batches)
+    }
+
     fn scanned(rows: Vec<OrderBookDelta>) -> anyhow::Result<anyhow::Result<Scan>> {
         let root = tempfile::tempdir()?;
         let dir = root.path().to_str().context("temp path is not UTF-8")?;
@@ -1604,11 +1817,7 @@ mod tests {
             scan.counts.get(&id).map(|counts| counts.books.batches),
             Some(3)
         );
-        assert_eq!(
-            check_books(good)?.len(),
-            3,
-            "the replay framing keeps every batch"
-        );
+        assert_eq!(framed(good)?, 3, "the replay framing keeps every batch");
         let cases = [
             (
                 "update before the first snapshot",
@@ -1663,7 +1872,7 @@ mod tests {
                 "{name}: scan gave {error:?}"
             );
             if name != "crossed book" {
-                let error = check_books(rows).err().map(|error| format!("{error:#}"));
+                let error = framed(rows).err().map(|error| format!("{error:#}"));
                 assert!(
                     error.as_deref().is_some_and(|error| error.contains(reason)),
                     "{name}: replay framing gave {error:?}"
@@ -1727,5 +1936,27 @@ mod tests {
         };
         assert_eq!(digest(live)?, digest(stored)?);
         Ok(())
+    }
+
+    #[test]
+    fn taps_count_bus_data_without_a_running_actor() {
+        let live = Live::default();
+        let taps = Taps::subscribe(&live);
+        let id = InstrumentId::from("BTC_USDT_Perp.GRVT");
+        let trade = TradeTick::new(
+            id,
+            Price::from("100.0"),
+            Quantity::from("0.001"),
+            AggressorSide::Buy,
+            TradeId::new("1-1"),
+            at(1),
+            at(1),
+        );
+        let topic = MStr::topic("data.trades.GRVT.BTC_USDT_Perp").expect("topic");
+        nautilus_common::msgbus::publish_trade(topic, &trade);
+        taps.unsubscribe();
+        nautilus_common::msgbus::publish_trade(topic, &trade);
+        let counts = live.lock().map(|c| c.get(&id).map(|c| c.trades.rows));
+        assert_eq!(counts.ok().flatten(), Some(1));
     }
 }
