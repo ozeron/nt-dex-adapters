@@ -22,13 +22,14 @@
 //! - `replay-grvt` requires `grvt-evidence.json`, applies `verify` to the catalog, and then replays
 //!   it through a backtest. `check_books` hands the backtest the verified deltas as batches; it
 //!   checks their framing and sequence order again but does not rebuild the books a second time.
-//! - `reconcile-grvt` applies `verify` first, then takes the instruments and the window from the
-//!   evidence: the whole minutes inside the book coverage every requested instrument shares. It
-//!   fails when a recorded instrument has no books or another instrument has data. It compares
-//!   every catalog trade with `trade_history` by ID, price, size, aggressor and event time, rejects
-//!   duplicate catalog IDs, and compares kline trade counts for every whole minute. A minute without
-//!   a kline counts as a difference when either side has trades in it, and is reported as
-//!   unverified otherwise.
+//! - `reconcile-grvt` applies `verify` first, which guarantees books for every recorded instrument
+//!   and no data for any other, and keeps the trades it read. The instruments and the window come
+//!   from the evidence: the whole minutes inside the book coverage every requested instrument
+//!   shares. Up to `RECONCILE_CONCURRENCY` instruments are fetched at once, each fetching
+//!   `trade_history` and klines together. It compares every catalog trade with `trade_history` by
+//!   ID, price, size, aggressor and event time, rejects duplicate catalog IDs, and compares kline
+//!   trade counts for every whole minute. A minute without a kline counts as a difference when
+//!   either side has trades in it, and is reported as unverified otherwise.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -61,9 +62,10 @@ use nautilus_model::{
 use nautilus_persistence::catalog::{traits::CatalogReader, types::CatalogQuery};
 use nt_dex_grvt::{
     GRVT, config::GrvtDataClientConfig, factories::GrvtDataClientFactory, http::GrvtHttpClient,
-    instrument_id, rest::BarWindow,
+    instrument_id, parse::TickSpec, rest::BarWindow,
 };
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 
 const DEFAULT_SYMBOLS: [&str; 3] = ["BTC_USDT_Perp", "ETH_USDT_Perp", "SOL_USDT_Perp"];
 const EVIDENCE: &str = "grvt-evidence.json";
@@ -71,6 +73,7 @@ const FAILED_EVIDENCE: &str = "grvt-evidence.failed.json";
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 const SCAN_CHUNK_ROWS: usize = 100_000;
+const RECONCILE_CONCURRENCY: usize = 3;
 const REQUIRED: [Stream; 5] = [
     Stream::Books,
     Stream::Quotes,
@@ -755,52 +758,45 @@ fn minute(ts: UnixNanos) -> u64 {
     ts.as_u64() / NANOSECONDS_IN_MINUTE
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Plan {
-    ids: BTreeSet<InstrumentId>,
-    minutes: Range<u64>,
-}
-
-fn plan(
-    evidence: &Evidence,
-    catalog: &BTreeMap<InstrumentId, Counts>,
-    trades: &[TradeTick],
-) -> anyhow::Result<Plan> {
-    for id in &evidence.instruments {
-        anyhow::ensure!(
-            catalog
-                .get(id)
-                .is_some_and(|counts| counts.books.batches > 0),
-            "catalog has no GRVT books for recorded {id}"
-        );
-    }
-    let unexpected: BTreeSet<_> = catalog
-        .keys()
-        .chain(trades.iter().map(|trade| &trade.instrument_id))
-        .filter(|id| !evidence.instruments.contains(id))
-        .collect();
-    anyhow::ensure!(
-        unexpected.is_empty(),
-        "catalog holds GRVT data for unrecorded instruments {unexpected:?}"
-    );
+fn whole_minutes(evidence: &Evidence) -> anyhow::Result<Range<u64>> {
     let (start, end) = evidence.coverage()?;
     let minutes = minute(start).saturating_add(1)..minute(end);
     anyhow::ensure!(
         minutes.end > minutes.start,
         "recording is shorter than one whole minute"
     );
-    Ok(Plan {
-        ids: evidence.instruments.clone(),
-        minutes,
-    })
+    Ok(minutes)
+}
+
+type Venue = (Vec<TradeTick>, HashMap<u64, u64>);
+
+async fn fetch(
+    http: GrvtHttpClient,
+    spec: TickSpec,
+    (from, to): (UnixNanos, UnixNanos),
+) -> anyhow::Result<(InstrumentId, Venue)> {
+    let bar_type = format!("{}-1-MINUTE-LAST-EXTERNAL", spec.id).parse()?;
+    let (trades, candles) = tokio::try_join!(
+        http.trades(spec, Some(from), Some(to), None),
+        http.candles(
+            spec,
+            bar_type,
+            (Some(from), Some(to)),
+            None,
+            BarWindow::Open
+        ),
+    )?;
+    let candles = candles
+        .into_iter()
+        .map(|candle| (minute(candle.open_time), candle.trades))
+        .collect();
+    Ok((spec.id, (trades, candles)))
 }
 
 pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
     let evidence = Evidence::read(dir)?;
-    let catalog = scan(dir, SCAN_CHUNK_ROWS, true)?;
-    verify(&evidence, &catalog.counts)?;
-    let trades = catalog.trades;
-    let Plan { ids, minutes } = plan(&evidence, &catalog.counts, &trades)?;
+    let trades = verify_catalog(dir, &evidence, true)?;
+    let minutes = whole_minutes(&evidence)?;
     let config = GrvtDataClientConfig::default();
     let http = GrvtHttpClient::new(&config.url_http, config.io_timeout_secs)?;
     let specs: HashMap<_, _> = http
@@ -809,33 +805,41 @@ pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
         .into_iter()
         .map(|listing| (listing.spec.id, listing.spec))
         .collect();
-    let (from, to) = bounds(&minutes);
+    let mut queue = evidence
+        .instruments
+        .iter()
+        .map(|id| {
+            specs
+                .get(id)
+                .copied()
+                .with_context(|| format!("unknown GRVT {id}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?
+        .into_iter();
+    let window = bounds(&minutes);
     println!(
         "reconciling {} whole minutes from {} to {}",
         minutes.end.saturating_sub(minutes.start),
-        from.to_rfc3339(),
-        to.to_rfc3339()
+        window.0.to_rfc3339(),
+        window.1.to_rfc3339()
     );
+    let mut tasks = JoinSet::new();
+    let mut venue = BTreeMap::new();
+    loop {
+        while tasks.len() < RECONCILE_CONCURRENCY
+            && let Some(spec) = queue.next()
+        {
+            tasks.spawn(fetch(http.clone(), spec, window));
+        }
+        let Some(fetched) = tasks.join_next().await else {
+            break;
+        };
+        let (id, rows) = fetched??;
+        venue.insert(id, rows);
+    }
     let mut differences = 0_usize;
-    for id in ids {
-        let spec = *specs
-            .get(&id)
-            .with_context(|| format!("unknown GRVT {id}"))?;
-        let venue = http.trades(spec, Some(from), Some(to), None).await?;
-        let bar_type = format!("{id}-1-MINUTE-LAST-EXTERNAL").parse()?;
-        let candles = http
-            .candles(
-                spec,
-                bar_type,
-                (Some(from), Some(to)),
-                None,
-                BarWindow::Open,
-            )
-            .await?
-            .into_iter()
-            .map(|candle| (minute(candle.open_time), candle.trades))
-            .collect();
-        let report = Reconciliation::new(id, &trades, venue, &candles, minutes.clone());
+    for (id, (rows, candles)) in venue {
+        let report = Reconciliation::new(id, &trades, rows, &candles, minutes.clone());
         println!("  {id}: {report}");
         differences = differences.saturating_add(report.differences());
     }
@@ -1309,7 +1313,18 @@ mod tests {
                 eth.batches.pop();
                 eth
             })?,
+            eth_changed("ETH catalog has no books", |mut eth| {
+                eth.batches.clear();
+                eth
+            })?,
             ("SOL was not requested", with_sol.clone(), with_sol.clone()),
+            ("SOL catalog holds only a trade", both()?.to_vec(), {
+                let mut sol_trade =
+                    Fixture::new("SOL_USDT_Perp")?.without(|row| matches!(row, Data::Trade(_)));
+                sol_trade.batches.clear();
+                let [btc, eth] = both()?;
+                vec![btc, eth, sol_trade]
+            }),
             (
                 "SOL catalog rows were not delivered",
                 both()?.to_vec(),
@@ -1358,44 +1373,30 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_plan_takes_instruments_and_window_from_the_evidence() -> anyhow::Result<()> {
+    fn reconcile_window_is_the_whole_minutes_every_instrument_shares() -> anyhow::Result<()> {
         let fixtures = both()?;
         let mut evidence = Evidence::new(ids(&["BTC_USDT_Perp", "ETH_USDT_Perp"])?);
         evidence.counts = Fixture::live(&fixtures)?;
-        let catalog = evidence.counts.clone();
-        let trade = |symbol: &str| -> anyhow::Result<TradeTick> {
-            Ok(TradeTick::new(
-                instrument_id(symbol)?,
-                Price::from("1.0"),
-                Quantity::from("1.0"),
-                AggressorSide::Buy,
-                TradeId::new("1-1"),
-                at(70),
-                at(70),
-            ))
-        };
-        let trades = vec![trade("BTC_USDT_Perp")?];
-        let plan = plan(&evidence, &catalog, &trades)?;
         let first = (T0 + 10 * SECOND) / NANOSECONDS_IN_MINUTE + 1;
-        assert_eq!(plan.ids, evidence.instruments);
         assert_eq!(
-            plan.minutes,
+            whole_minutes(&evidence)?,
             first..(T0 + 150 * SECOND) / NANOSECONDS_IN_MINUTE
         );
         let eth = instrument_id("ETH_USDT_Perp")?;
-        let mut no_eth_books = catalog.clone();
-        if let Some(counts) = no_eth_books.get_mut(&eth) {
+        let mut no_eth_books = evidence.clone();
+        if let Some(counts) = no_eth_books.counts.get_mut(&eth) {
             counts.books = Books::default();
         }
-        assert!(super::plan(&evidence, &no_eth_books, &trades).is_err());
-        let mut no_eth = catalog.clone();
-        no_eth.remove(&eth);
-        assert!(super::plan(&evidence, &no_eth, &trades).is_err());
-        let sol_trades = vec![trade("BTC_USDT_Perp")?, trade("SOL_USDT_Perp")?];
-        assert!(super::plan(&evidence, &catalog, &sol_trades).is_err());
-        let mut sol = catalog.clone();
-        sol.insert(instrument_id("SOL_USDT_Perp")?, Counts::default());
-        assert!(super::plan(&evidence, &sol, &trades).is_err());
+        assert!(whole_minutes(&no_eth_books).is_err(), "ETH has no books");
+        let mut no_eth = evidence.clone();
+        no_eth.counts.remove(&eth);
+        assert!(whole_minutes(&no_eth).is_err(), "ETH has no counts");
+        let mut short = evidence.clone();
+        for counts in short.counts.values_mut() {
+            counts.books.first_ns = first * NANOSECONDS_IN_MINUTE;
+            counts.books.last_ns = (first + 1) * NANOSECONDS_IN_MINUTE - 1;
+        }
+        assert!(whole_minutes(&short).is_err(), "no whole minute");
         Ok(())
     }
 
