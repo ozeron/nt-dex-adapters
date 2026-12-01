@@ -324,6 +324,7 @@ impl DataClient for GrvtDataClient {
         let (refresh, refreshed) = mpsc::unbounded_channel();
         let feed = Feed {
             config: self.config.clone(),
+            http: self.http.clone(),
             instruments: specs.clone(),
             sender: self.sender.clone(),
             cancel: cancel.clone(),

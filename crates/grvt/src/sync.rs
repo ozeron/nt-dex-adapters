@@ -11,15 +11,18 @@
 //!   caller resubscribes that selector only.
 //! - Global numbers are exchange event numbers, so a snapshot anchor and its deltas order one
 //!   instrument across resubscriptions and reconnects without an offset.
-//! - `TradeWatermark`: trade ids rise monotonically (`execution-fill`). The first subscription's
-//!   complete snapshot establishes the watermark without publishing anything. Each later
-//!   subscription's snapshot publishes trades above it, which fills an outage. A snapshot cut off
-//!   before it completes does not establish the watermark; the next complete one seeds it instead,
-//!   so pre-subscription history is never published. The caller only offers trades that passed
-//!   validation, so a rejected payload never moves the watermark.
-//! - Recovery can still leave a hole, which `gap` reports once per snapshot: prints between an
-//!   interrupted first snapshot and the complete one that seeds the watermark, or an outage longer
-//!   than the snapshot, seen as a recovery snapshot with trades that are all above the watermark.
+//! - `TradeWatermark`: trade ids rise monotonically (`execution-fill`). It remembers when trades
+//!   were first requested. Snapshot trades are offered in order and published once the snapshot
+//!   completes. Before the first complete snapshot only trades at or after that time are published,
+//!   so pre-subscription history never is; afterwards every trade above the highest id seen is,
+//!   which fills an outage. A completed snapshot that does not reach back to its anchor (the
+//!   highest id seen when it was requested, or the first request time before any) leaves a hole,
+//!   returned as a `TradeHole` for the caller to fill from `trade_history`. The caller only offers
+//!   trades that passed validation, so a rejected payload never moves the watermark. Times come
+//!   from the venue's `event_time` and the local clock, so clock skew can shift the pre-subscription
+//!   boundary by that skew.
+
+use nautilus_core::UnixNanos;
 
 use crate::parse::TradeKey;
 
@@ -90,73 +93,72 @@ impl Selector {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TradeGap {
-    InterruptedSeed,
-    NoOverlap { after: TradeKey, first: TradeKey },
+pub(crate) struct TradeHole {
+    pub after: Option<TradeKey>,
+    pub from: UnixNanos,
+    pub before: (TradeKey, UnixNanos),
+}
+
+impl TradeHole {
+    pub(crate) fn contains(&self, key: TradeKey, time: UnixNanos) -> bool {
+        self.after.is_none_or(|after| key > after) && key < self.before.0 && time >= self.from
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct TradeWatermark {
-    last: Option<TradeKey>,
+    since: Option<UnixNanos>,
+    last: Option<(TradeKey, UnixNanos)>,
     established: bool,
-    seed: Option<TradeKey>,
-    interrupted: bool,
-    recovery: Option<(TradeKey, Option<TradeKey>, bool)>,
-    gap: Option<TradeGap>,
+    anchor: Option<(Option<TradeKey>, UnixNanos)>,
+    covered: bool,
+    first: Option<(TradeKey, UnixNanos)>,
 }
 
 impl TradeWatermark {
-    pub(crate) fn subscribed(&mut self) {
-        self.interrupted |= !self.established && self.seed.is_some();
-        self.seed = None;
-        self.recovery = self
-            .last
-            .filter(|_| self.established)
-            .map(|last| (last, None, false));
+    pub(crate) fn subscribed(&mut self, at: UnixNanos) {
+        let since = *self.since.get_or_insert(at);
+        self.anchor = Some(match self.last.filter(|_| self.established) {
+            Some((key, time)) => (Some(key), time),
+            None => (None, since),
+        });
+        self.covered = false;
+        self.first = None;
     }
 
-    pub(crate) fn snapshot(&mut self, key: Option<TradeKey>, complete: bool) -> bool {
-        let mut publish = false;
-        if let Some(key) = key {
-            if self.established {
-                if let Some((after, first, overlap)) = &mut self.recovery {
-                    *overlap |= key <= *after;
-                    first.get_or_insert(key);
-                }
-                publish = self.last.is_none_or(|last| key > last);
-                self.raise(key);
-            } else {
-                self.seed = Some(self.seed.map_or(key, |seed| seed.max(key)));
-            }
+    pub(crate) fn offer(&mut self, key: TradeKey, time: UnixNanos) -> bool {
+        self.first.get_or_insert((key, time));
+        self.covered |= match self.anchor {
+            Some((Some(anchor), _)) => key <= anchor,
+            Some((None, since)) => time < since,
+            None => true,
+        };
+        let fresh = self.last.is_none_or(|(last, _)| key > last)
+            && (self.established || self.since.is_none_or(|since| time >= since));
+        if self.last.is_none_or(|(last, _)| key > last) {
+            self.last = Some((key, time));
         }
-        if complete {
-            if !self.established {
-                self.established = true;
-                self.last = self.seed.take();
-                if std::mem::take(&mut self.interrupted) {
-                    self.gap = Some(TradeGap::InterruptedSeed);
-                }
-            } else if let Some((after, Some(first), false)) = self.recovery.take() {
-                self.gap = Some(TradeGap::NoOverlap { after, first });
-            }
-            self.recovery = None;
+        fresh
+    }
+
+    pub(crate) fn complete(&mut self) -> Option<TradeHole> {
+        self.established = true;
+        let first = self.first.take();
+        let covered = std::mem::replace(&mut self.covered, true);
+        let (after, from) = self.anchor.take()?;
+        let before = first.filter(|_| !covered)?;
+        Some(TradeHole {
+            after,
+            from,
+            before,
+        })
+    }
+
+    pub(crate) fn live(&mut self, key: TradeKey, time: UnixNanos) -> bool {
+        if !self.established {
+            self.complete();
         }
-        publish
-    }
-
-    pub(crate) fn gap(&mut self) -> Option<TradeGap> {
-        self.gap.take()
-    }
-
-    pub(crate) fn live(&mut self, key: TradeKey) -> bool {
-        self.snapshot(None, true);
-        let publish = self.last.is_none_or(|last| key > last);
-        self.raise(key);
-        publish
-    }
-
-    fn raise(&mut self, key: TradeKey) {
-        self.last = Some(self.last.map_or(key, |last| last.max(key)));
+        self.offer(key, time)
     }
 }
 
@@ -230,78 +232,90 @@ mod tests {
         assert_eq!(selector.step(80, 70), Step::Deliver, "no snapshot declared");
     }
 
-    #[test]
-    fn complete_first_snapshot_seeds_and_later_snapshots_recover() {
-        let mut trades = TradeWatermark::default();
-        trades.subscribed();
-        assert!(!trades.snapshot(Some((10, 1)), false));
-        assert!(!trades.snapshot(Some((11, 1)), true));
-        assert!(trades.live((12, 1)));
-        assert!(!trades.live((12, 1)));
-        trades.subscribed();
-        assert!(!trades.snapshot(Some((11, 1)), false));
-        assert!(!trades.snapshot(Some((12, 1)), false));
-        assert!(trades.snapshot(Some((12, 2)), false));
-        assert!(trades.snapshot(Some((13, 1)), true));
-        assert!(!trades.live((13, 1)));
-        assert!(trades.live((14, 1)));
+    const SUBSCRIBED: u64 = 1_000;
+
+    fn at(time: u64) -> UnixNanos {
+        UnixNanos::from(time)
     }
 
     #[test]
-    fn interrupted_first_snapshot_reseeds_instead_of_publishing() {
+    fn first_snapshot_publishes_only_trades_after_the_request() {
         let mut trades = TradeWatermark::default();
-        trades.subscribed();
-        assert!(!trades.snapshot(Some((5, 1)), false));
-        trades.subscribed();
-        assert!(!trades.snapshot(Some((6, 1)), false));
-        assert_eq!(trades.gap(), None);
-        assert!(!trades.snapshot(Some((8, 1)), true));
-        assert_eq!(trades.gap(), Some(TradeGap::InterruptedSeed));
-        assert_eq!(trades.gap(), None, "reported once");
-        assert!(!trades.live((8, 1)));
-        assert!(trades.live((9, 1)));
+        trades.subscribed(at(SUBSCRIBED));
+        assert!(!trades.offer((10, 1), at(900)), "history");
+        assert!(trades.offer((11, 1), at(1_100)), "after the request");
+        assert_eq!(trades.complete(), None, "the snapshot reaches back");
+        assert!(trades.live((12, 1), at(1_200)));
+        assert!(!trades.live((12, 1), at(1_200)), "duplicate");
     }
 
     #[test]
-    fn recovery_snapshot_without_overlap_reports_a_hole() {
+    fn recovery_publishes_above_the_watermark_once() {
         let mut trades = TradeWatermark::default();
-        trades.subscribed();
-        assert!(!trades.snapshot(Some((10, 1)), true));
-        trades.subscribed();
-        assert!(!trades.snapshot(Some((9, 1)), false));
-        assert!(trades.snapshot(Some((11, 1)), true));
+        trades.subscribed(at(SUBSCRIBED));
+        trades.offer((10, 1), at(900));
+        assert_eq!(trades.complete(), None);
+        trades.subscribed(at(2_000));
+        assert!(!trades.offer((10, 1), at(900)));
+        assert!(trades.offer((11, 1), at(1_500)));
+        assert!(trades.offer((11, 2), at(1_500)));
+        assert_eq!(trades.complete(), None);
+        assert!(!trades.live((11, 2), at(1_500)));
+        assert!(trades.live((12, 1), at(2_100)));
+    }
+
+    #[test]
+    fn recovery_without_overlap_returns_the_hole() {
+        let mut trades = TradeWatermark::default();
+        trades.subscribed(at(SUBSCRIBED));
+        trades.offer((10, 1), at(900));
+        trades.complete();
+        trades.subscribed(at(5_000));
+        assert!(trades.offer((20, 1), at(4_000)));
+        assert!(trades.offer((21, 1), at(4_100)));
+        let hole = trades.complete().expect("hole");
         assert_eq!(
-            trades.gap(),
-            None,
-            "the snapshot reached back to the watermark"
+            hole,
+            TradeHole {
+                after: Some((10, 1)),
+                from: at(900),
+                before: ((20, 1), at(4_000))
+            }
         );
-        trades.subscribed();
-        assert!(trades.snapshot(Some((20, 1)), false));
-        assert!(trades.snapshot(Some((21, 1)), true));
-        assert_eq!(
-            trades.gap(),
-            Some(TradeGap::NoOverlap {
-                after: (11, 1),
-                first: (20, 1)
-            })
-        );
-        trades.subscribed();
-        assert!(!trades.snapshot(None, true));
-        assert_eq!(trades.gap(), None, "an empty snapshot proves nothing");
+        assert!(hole.contains((15, 1), at(2_000)));
+        assert!(!hole.contains((10, 1), at(900)) && !hole.contains((20, 1), at(4_000)));
     }
 
     #[test]
-    fn empty_or_rejected_snapshot_frames_still_complete_the_seed() {
-        let mut empty = TradeWatermark::default();
-        empty.subscribed();
-        assert!(!empty.snapshot(None, true));
-        assert!(empty.live((1, 1)));
-        let mut rejected = TradeWatermark::default();
-        rejected.subscribed();
-        assert!(!rejected.snapshot(Some((4, 1)), false));
-        assert!(!rejected.snapshot(None, true));
-        assert!(!rejected.live((4, 1)));
-        assert!(rejected.live((5, 1)));
+    fn interrupted_first_snapshot_keeps_its_boundary_and_returns_the_hole() {
+        let mut trades = TradeWatermark::default();
+        trades.subscribed(at(SUBSCRIBED));
+        assert!(!trades.offer((5, 1), at(900)));
+        assert!(trades.offer((6, 1), at(1_100)));
+        trades.subscribed(at(3_000));
+        assert!(!trades.offer((6, 1), at(1_100)), "already offered");
+        assert!(trades.offer((9, 1), at(2_500)));
+        let hole = trades.complete().expect("hole");
+        assert_eq!(
+            hole,
+            TradeHole {
+                after: None,
+                from: at(SUBSCRIBED),
+                before: ((6, 1), at(1_100))
+            }
+        );
+        assert!(!trades.live((9, 1), at(2_500)));
+        assert!(trades.live((10, 1), at(3_100)));
+    }
+
+    #[test]
+    fn empty_snapshots_leave_no_hole() {
+        let mut trades = TradeWatermark::default();
+        trades.subscribed(at(SUBSCRIBED));
+        assert_eq!(trades.complete(), None);
+        assert!(trades.live((1, 1), at(1_100)));
+        trades.subscribed(at(2_000));
+        assert_eq!(trades.complete(), None);
     }
 }
 
@@ -310,8 +324,32 @@ mod captured {
     use anyhow::Context;
     use serde_json::Value;
 
+    use nautilus_core::UnixNanos;
+
     use super::{Selector, Step, TradeWatermark};
-    use crate::parse::{Frame, Stream, frame, trade_key};
+    use crate::parse::{Frame, Stream, TradeKey, frame, trade_key};
+
+    fn trade_frame(
+        connection: u64,
+        row: &Value,
+        feed: &str,
+    ) -> anyhow::Result<(u64, TradeKey, u64, u64)> {
+        let trade: Value = serde_json::from_str(feed)?;
+        let id = trade
+            .get("trade_id")
+            .and_then(Value::as_str)
+            .context("trade id")?;
+        let time = trade
+            .get("event_time")
+            .and_then(Value::as_str)
+            .context("event time")?
+            .parse::<u64>()?;
+        let received = row
+            .get("ts_recv_ns")
+            .and_then(Value::as_u64)
+            .context("receive time")?;
+        Ok((connection, trade_key(id)?, time, received))
+    }
 
     #[test]
     fn captured_resubscribe_and_reconnect_keep_books_ordered_and_trades_unique()
@@ -337,10 +375,8 @@ mod captured {
             if row.get("sent").and_then(Value::as_bool) == Some(true) {
                 let request: Value = serde_json::from_str(raw)?;
                 let id = request.get("id").and_then(Value::as_u64).context("id")?;
-                match request.pointer("/params/stream").and_then(Value::as_str) {
-                    Some("v1.book.d") => book.requested(id),
-                    Some("v1.trade") => trades.subscribed(),
-                    _ => {}
+                if request.pointer("/params/stream").and_then(Value::as_str) == Some("v1.book.d") {
+                    book.requested(id);
                 }
                 continue;
             }
@@ -373,14 +409,7 @@ mod captured {
                     stream: Stream::Trade,
                     feed,
                     ..
-                } => {
-                    let trade: Value = serde_json::from_str(feed)?;
-                    let id = trade
-                        .get("trade_id")
-                        .and_then(Value::as_str)
-                        .context("trade id")?;
-                    trade_frames.push((connection, trade_key(id)?));
-                }
+                } => trade_frames.push(trade_frame(connection, &row, feed)?),
                 _ => {}
             }
         }
@@ -398,18 +427,16 @@ mod captured {
         );
         assert!(catalog.windows(2).all(|pair| pair[0] <= pair[1]));
         for conn in [1, 2] {
-            let keys: Vec<_> = trade_frames
-                .iter()
-                .filter(|(c, _)| *c == conn)
-                .map(|(_, key)| *key)
-                .collect();
-            assert_eq!(keys.len(), 3);
-            trades.subscribed();
-            for (index, key) in keys.iter().enumerate() {
-                if trades.snapshot(Some(*key), index + 1 == keys.len()) {
+            let frames: Vec<_> = trade_frames.iter().filter(|f| f.0 == conn).collect();
+            assert_eq!(frames.len(), 3);
+            let requested = frames.first().map(|f| f.3).context("frames")?;
+            trades.subscribed(UnixNanos::from(requested));
+            for &&(_, key, time, _) in &frames {
+                if trades.offer(key, UnixNanos::from(time)) {
                     published += 1;
                 }
             }
+            assert_eq!(trades.complete(), None, "connection {conn} left a hole");
         }
         assert_eq!(published, 0, "the reconnect snapshot replays seen trades");
         Ok(())

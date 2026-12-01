@@ -22,6 +22,10 @@
 //! - More than `MAX_RESYNCS` resubscriptions of one selector within `RESYNC_WINDOW`, a missing
 //!   reply or snapshot, a heartbeat timeout or a close reconnects with backoff and resubscribes
 //!   everything.
+//! - Trade snapshot prints are held until the snapshot completes. If it leaves a hole (see
+//!   `TradeWatermark`), the hole is fetched from `trade_history` (up to `MAX_FILL` prints) and
+//!   published first; snapshot and live prints wait until then, so trades stay in id order. A
+//!   failed fill is logged and the held prints are published.
 //! - A misfit trade snapshot payload is logged with its raw frame and dropped before it can move
 //!   the trade watermark; it still counts toward the declared snapshot. Set `debug_frames` to log
 //!   every raw frame.
@@ -37,7 +41,10 @@ use futures_util::{SinkExt, StreamExt};
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    data::Data, enums::BookType, identifiers::InstrumentId, orderbook::OrderBook,
+    data::{Data, TradeTick},
+    enums::BookType,
+    identifiers::InstrumentId,
+    orderbook::OrderBook,
 };
 use serde_json::json;
 use tokio::{
@@ -50,16 +57,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::GrvtDataClientConfig,
+    http::GrvtHttpClient,
     parse::{
         self, Channel, Frame, Funding, Listing, Stream, SubscribeResult, TickSpec, TopOfBook,
-        WireBook, WireTrade,
+        TradeKey, WireBook, WireTrade,
     },
-    sync::{Selector, Step, TradeGap, TradeWatermark},
+    sync::{Selector, Step, TradeHole, TradeWatermark},
 };
 
 const MAX_RESYNCS: usize = 3;
 const RESYNC_WINDOW: Duration = Duration::from_mins(1);
 const TRADE_SNAPSHOT_IDLE_FACTOR: u32 = 3;
+const MAX_FILL: usize = 50_000;
 
 pub(crate) type Demand = BTreeMap<(Channel, InstrumentId), u64>;
 pub(crate) type Specs = Arc<RwLock<HashMap<String, TickSpec>>>;
@@ -75,20 +84,121 @@ pub(crate) struct Refresh {
 
 pub(crate) struct Feed {
     pub config: GrvtDataClientConfig,
+    pub http: GrvtHttpClient,
     pub instruments: Specs,
     pub sender: EventSender<DataEvent>,
     pub cancel: CancellationToken,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
+struct Trades {
+    generation: u64,
+    watermark: TradeWatermark,
+    held: Vec<TradeTick>,
+    filling: bool,
+}
+
+impl Trades {
+    fn completed(&mut self, id: InstrumentId) -> (Vec<TradeTick>, Option<TradeHole>) {
+        let hole = self.watermark.complete();
+        if self.filling {
+            if let Some(hole) = hole {
+                log::warn!("GRVT {id} trade hole {hole:?} opened during a fill is not recovered");
+            }
+            return (Vec::new(), None);
+        }
+        if hole.is_some() {
+            self.filling = true;
+            return (Vec::new(), hole);
+        }
+        (std::mem::take(&mut self.held), None)
+    }
+}
+
+struct Fill {
+    id: InstrumentId,
+    generation: u64,
+    hole: TradeHole,
+    rows: anyhow::Result<Vec<TradeTick>>,
+}
+
 struct Continuity {
-    trades: HashMap<InstrumentId, (u64, TradeWatermark)>,
+    trades: HashMap<InstrumentId, Trades>,
     books: HashMap<InstrumentId, u64>,
+    released: Vec<TradeTick>,
+    holes: Vec<(InstrumentId, u64, TradeHole)>,
+    fills: (mpsc::UnboundedSender<Fill>, mpsc::UnboundedReceiver<Fill>),
+}
+
+impl Default for Continuity {
+    fn default() -> Self {
+        Self {
+            trades: HashMap::new(),
+            books: HashMap::new(),
+            released: Vec::new(),
+            holes: Vec::new(),
+            fills: mpsc::unbounded_channel(),
+        }
+    }
 }
 
 impl Continuity {
-    fn watermark(&mut self, id: InstrumentId) -> &mut TradeWatermark {
-        &mut self.trades.entry(id).or_default().1
+    fn filled(&mut self, fill: Fill) {
+        let Fill {
+            id,
+            generation,
+            hole,
+            rows,
+        } = fill;
+        let Some(trades) = self
+            .trades
+            .get_mut(&id)
+            .filter(|trades| trades.generation == generation && trades.filling)
+        else {
+            return;
+        };
+        trades.filling = false;
+        let received = get_atomic_clock_realtime().get_time_ns();
+        match rows {
+            Ok(rows) => {
+                if rows.len() >= MAX_FILL {
+                    log::warn!("GRVT {id} trade hole {hole:?} exceeds {MAX_FILL} trades");
+                }
+                let mut missed: Vec<(TradeKey, TradeTick)> = rows
+                    .into_iter()
+                    .filter_map(|mut tick| {
+                        let key = parse::trade_key(tick.trade_id.as_str()).ok()?;
+                        tick.ts_init = received;
+                        hole.contains(key, tick.ts_event).then_some((key, tick))
+                    })
+                    .collect();
+                missed.sort_by_key(|(key, _)| *key);
+                missed.dedup_by_key(|(key, _)| *key);
+                log::info!(
+                    "GRVT {id} recovered {} trades from trade_history",
+                    missed.len()
+                );
+                self.released
+                    .extend(missed.into_iter().map(|(_, tick)| tick));
+            }
+            Err(error) => {
+                log::warn!("GRVT {id} trade hole {hole:?} not filled: {error:#}");
+            }
+        }
+        let trades = self
+            .trades
+            .get_mut(&id)
+            .map(|t| std::mem::take(&mut t.held));
+        self.released.extend(trades.into_iter().flatten());
+    }
+
+    fn complete_trades(&mut self, id: InstrumentId) {
+        let trades = self.trades.entry(id).or_default();
+        let (released, hole) = trades.completed(id);
+        self.released.extend(released);
+        if let Some(hole) = hole {
+            self.holes.push((id, trades.generation, hole));
+        }
     }
 }
 
@@ -157,11 +267,16 @@ impl Connection {
         if key.0 == Stream::Trade {
             let entry = continuity.trades.entry(id).or_default();
             if let Some(generation) = generation
-                && entry.0 != generation
+                && entry.generation != generation
             {
-                *entry = (generation, TradeWatermark::default());
+                *entry = Trades {
+                    generation,
+                    ..Trades::default()
+                };
             }
-            entry.1.subscribed();
+            entry
+                .watermark
+                .subscribed(get_atomic_clock_realtime().get_time_ns());
         }
     }
 
@@ -200,6 +315,38 @@ impl Feed {
             .map_err(|_| anyhow::anyhow!("GRVT specs lock poisoned"))?
             .get(symbol)
             .copied())
+    }
+
+    fn release(&self, demand: &Demand, continuity: &mut Continuity) -> anyhow::Result<()> {
+        for tick in continuity.released.drain(..) {
+            if demand.contains_key(&(Channel::Trades, tick.instrument_id)) {
+                self.sender
+                    .send(DataEvent::Data(Data::Trade(tick)))
+                    .map_err(|_| anyhow::anyhow!("GRVT data receiver closed"))?;
+            }
+        }
+        for (id, generation, hole) in continuity.holes.drain(..) {
+            log::warn!("GRVT {id} trade snapshot left a hole {hole:?}; filling from trade_history");
+            let spec = self.known(id.symbol.as_str())?;
+            let http = self.http.clone();
+            let done = continuity.fills.0.clone();
+            tokio::spawn(async move {
+                let rows = match spec {
+                    Some(spec) => {
+                        http.trades(spec, Some(hole.from), Some(hole.before.1), Some(MAX_FILL))
+                            .await
+                    }
+                    None => Err(anyhow::anyhow!("GRVT {id} was delisted")),
+                };
+                drop(done.send(Fill {
+                    id,
+                    generation,
+                    hole,
+                    rows,
+                }));
+            });
+        }
+        Ok(())
     }
 
     fn apply(&self, update: Refresh) -> anyhow::Result<Vec<InstrumentId>> {
@@ -403,6 +550,7 @@ impl Feed {
                         }
                         break;
                     }
+                    Some(fill) = continuity.fills.1.recv() => continuity.filled(fill),
                     Some(update) = refresh.recv() => {
                         let ids = self.apply(update)?;
                         let wanted = self.wanted(&demand)?;
@@ -457,6 +605,7 @@ impl Feed {
                         }
                     }
                 }
+                self.release(&demand, continuity)?;
                 let mut sent = BTreeSet::new();
                 for resync in resyncs {
                     if sent.insert(resync.key.clone()) {
@@ -492,7 +641,7 @@ impl Feed {
                 state.pending.remove(&key);
                 let id = self.spec(sub)?.id;
                 if stream == Stream::Trade {
-                    continuity.watermark(id).snapshot(None, true);
+                    continuity.complete_trades(id);
                 } else {
                     resyncs.push(Resync {
                         key,
@@ -614,31 +763,29 @@ impl Feed {
         } = *update;
         match stream {
             Stream::Trade => {
-                let watermark = continuity.watermark(spec.id);
                 let tick = serde_json::from_str::<WireTrade>(feed)
                     .map_err(anyhow::Error::from)
                     .and_then(|trade| Ok((trade.key()?, trade.tick(spec, received)?)));
-                let (key, tick) = match tick {
-                    Ok(valid) => valid,
-                    Err(error) => {
-                        if let Some(complete) = snapshot {
-                            watermark.snapshot(None, complete);
+                let trades = continuity.trades.entry(spec.id).or_default();
+                let outcome = tick.map(|(key, tick)| match snapshot {
+                    Some(_) => {
+                        if trades.watermark.offer(key, tick.ts_event) {
+                            trades.held.push(tick);
                         }
-                        return Err(error);
                     }
-                };
-                let fresh = match snapshot {
-                    Some(complete) => watermark.snapshot(Some(key), complete),
-                    None => watermark.live(key),
-                };
-                if let Some(gap) = watermark.gap() {
-                    report(spec.id, gap);
+                    None if trades.watermark.live(key, tick.ts_event) => {
+                        if trades.filling {
+                            trades.held.push(tick);
+                        } else {
+                            continuity.released.push(tick);
+                        }
+                    }
+                    None => {}
+                });
+                if snapshot == Some(true) {
+                    continuity.complete_trades(spec.id);
                 }
-                Ok(if fresh && wants(Channel::Trades) {
-                    vec![Data::Trade(tick)]
-                } else {
-                    Vec::new()
-                })
+                outcome.map(|()| Vec::new())
             }
             Stream::Mini => state.tops.entry(spec.id).or_default().apply(
                 feed,
@@ -699,18 +846,6 @@ impl Feed {
     }
 }
 
-fn report(id: InstrumentId, gap: TradeGap) {
-    match gap {
-        TradeGap::InterruptedSeed => log::warn!(
-            "GRVT {id} trades between the interrupted first snapshot and this one are not recovered"
-        ),
-        TradeGap::NoOverlap { after, first } => log::warn!(
-            "GRVT {id} recovery snapshot starts at trade {first:?} without reaching {after:?}: \
-             trades in between may be missing"
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,9 +896,18 @@ mod tests {
         url_ws: String,
         cancel: &CancellationToken,
     ) -> anyhow::Result<(Feed, mpsc::UnboundedReceiver<DataEvent>)> {
+        feed_with(url_ws, "http://127.0.0.1:9", cancel)
+    }
+
+    fn feed_with(
+        url_ws: String,
+        url_http: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<(Feed, mpsc::UnboundedReceiver<DataEvent>)> {
         let (tx, events) = mpsc::unbounded_channel();
         Ok((
             Feed {
+                http: GrvtHttpClient::new(url_http, 2)?,
                 config: GrvtDataClientConfig {
                     url_ws,
                     io_timeout_secs: 2,
@@ -850,9 +994,20 @@ mod tests {
 
     impl Client {
         async fn start(channels: &[(Channel, &str)]) -> anyhow::Result<(TcpListener, Self)> {
+            Self::start_with(channels, "http://127.0.0.1:9").await
+        }
+
+        async fn start_with(
+            channels: &[(Channel, &str)],
+            url_http: &str,
+        ) -> anyhow::Result<(TcpListener, Self)> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let cancel = CancellationToken::new();
-            let (feed, events) = feed(format!("ws://{}", listener.local_addr()?), &cancel)?;
+            let (feed, events) = feed_with(
+                format!("ws://{}", listener.local_addr()?),
+                url_http,
+                &cancel,
+            )?;
             let demand = channels
                 .iter()
                 .zip(1..)
@@ -952,12 +1107,27 @@ mod tests {
         book_for(BTC, sequence, prev, bids, asks)
     }
 
+    const T0: u64 = 1_795_980_218_389_400_501;
+
+    fn trade_row(instrument: &str, id: &str, time: u64) -> Value {
+        json!({"event_time":time.to_string(),"instrument":instrument,
+            "is_taker_buyer":true,"size":"0.000552948","price":"60383.0","trade_id":id})
+    }
+
+    fn trade_at(sequence: u64, prev: u64, id: &str, time: u64) -> Message {
+        Message::text(
+            json!({"stream":"v1.trade","selector":format!("{BTC}@500"),
+                "sequence_number":sequence.to_string(),"prev_sequence_number":prev.to_string(),
+                "feed":trade_row(BTC, id, time)})
+            .to_string(),
+        )
+    }
+
     fn trade_as(instrument: &str, sequence: u64, prev: u64, id: &str) -> Message {
         Message::text(
             json!({"stream":"v1.trade","selector":format!("{BTC}@500"),
                 "sequence_number":sequence.to_string(),"prev_sequence_number":prev.to_string(),
-                "feed":{"event_time":"1795980218389400501","instrument":instrument,
-                "is_taker_buyer":true,"size":"0.000552948","price":"60383.0","trade_id":id}})
+                "feed":trade_row(instrument, id, T0)})
             .to_string(),
         )
     }
@@ -1165,6 +1335,50 @@ mod tests {
             ["3-1", "4-1", "4-2", "5-1", "6-1", "6-2"]
         );
         assert!(client.quiet().await);
+        client.stop().await
+    }
+
+    #[tokio::test]
+    async fn recovery_hole_is_filled_from_trade_history_in_order() -> anyhow::Result<()> {
+        let (base, seen) = crate::http::tests::mock(|_, _| {
+            let rows: Vec<Value> = [("10-1", 0), ("11-1", 1), ("12-1", 2), ("20-1", 10)]
+                .iter()
+                .map(|&(id, offset)| trade_row(BTC, id, T0 + offset))
+                .collect();
+            json!({"result": rows, "next": ""})
+        })
+        .await?;
+        let (listener, mut client) = Client::start_with(&[(Channel::Trades, BTC)], &base).await?;
+        let mut server = Server::accept(&listener).await?;
+        let request = server.request().await?;
+        server.ack(&request, 2, 1).await?;
+        server.send(trade_at(0, 0, "10-1", T0)).await?;
+        server.0.close(None).await?;
+        let mut server = Server::accept(&listener).await?;
+        let request = server.request().await?;
+        server.ack(&request, 30, 2).await?;
+        server.send(trade_at(0, 0, "20-1", T0 + 10)).await?;
+        server.send(trade_at(0, 0, "21-1", T0 + 11)).await?;
+        server.send(trade_at(31, 30, "22-1", T0 + 12)).await?;
+        assert_eq!(
+            client.trades(5).await?,
+            ["11-1", "12-1", "20-1", "21-1", "22-1"]
+        );
+        assert!(client.quiet().await);
+        let (path, body) = seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lock"))?
+            .first()
+            .cloned()
+            .context("no trade_history request")?;
+        assert!(path.ends_with("trade_history"), "{path}");
+        assert_eq!(
+            (body.get("start_time"), body.get("end_time")),
+            (
+                Some(&json!(T0.to_string())),
+                Some(&json!((T0 + 10).to_string()))
+            )
+        );
         client.stop().await
     }
 

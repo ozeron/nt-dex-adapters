@@ -227,7 +227,7 @@ impl GrvtHttpClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use tokio::{
@@ -237,9 +237,9 @@ mod tests {
 
     use super::*;
 
-    type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+    pub(crate) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 
-    async fn mock(
+    pub(crate) async fn mock(
         reply: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
     ) -> anyhow::Result<(String, Seen)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
