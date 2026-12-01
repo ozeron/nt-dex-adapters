@@ -13,11 +13,15 @@
 //!   requested instrument has every required stream, no other instrument appears, and the catalog
 //!   recomputes the same counts and digests. Recording writes `grvt-evidence.json` only when that
 //!   passes, and `grvt-evidence.failed.json` otherwise.
-//! - `replay-grvt` requires `grvt-evidence.json`, applies `verify` to the catalog, and then replays
-//!   it through a backtest.
-//! - `check_books` rebuilds each book from its first snapshot, accepts a fresh Clear after a
+//! - `scan` reads each catalog stream once in bounded, `ts_init`-ordered chunks and keeps only
+//!   per-instrument state: counts, digests, and one `BookCheck` (pending batch, book, last sequence,
+//!   batch, snapshot and crossed counts). A full-day catalog never sits in memory.
+//! - `BookCheck` rebuilds each book from its first snapshot, accepts a fresh Clear after a
 //!   resubscription, and fails on crossed books, updates before a snapshot, or sequences that do
 //!   not increase. A resubscription snapshot may repeat the last sequence when nothing changed.
+//! - `replay-grvt` requires `grvt-evidence.json`, applies `verify` to the catalog, and then replays
+//!   it through a backtest. `check_books` hands the backtest the verified deltas as batches; it
+//!   checks their framing and sequence order again but does not rebuild the books a second time.
 //! - `reconcile-grvt` applies `verify` first, then takes the instruments and the window from the
 //!   evidence: the whole minutes inside the book coverage every requested instrument shares. It
 //!   fails when a recorded instrument has no books or another instrument has data. It compares
@@ -29,6 +33,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroUsize,
+    ops::Range,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -42,18 +47,18 @@ use nautilus_common::{
     logging::logger::LoggerConfig,
     nautilus_actor,
 };
-use nautilus_core::UnixNanos;
+use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_MINUTE};
 use nautilus_live::node::LiveNode;
 use nautilus_model::{
     data::{
-        FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, OrderBookDelta, OrderBookDeltas,
-        QuoteTick, TradeTick,
+        DataBatch, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, NautilusDataType,
+        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
     },
     enums::{AggressorSide, BookAction, BookType, OrderSide},
     identifiers::{ActorId, ClientId, InstrumentId, TraderId},
     orderbook::OrderBook,
-    types::{Price, Quantity},
 };
+use nautilus_persistence::catalog::{traits::CatalogReader, types::CatalogQuery};
 use nt_dex_grvt::{
     GRVT, config::GrvtDataClientConfig, factories::GrvtDataClientFactory, http::GrvtHttpClient,
     instrument_id, rest::BarWindow,
@@ -61,11 +66,11 @@ use nt_dex_grvt::{
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_SYMBOLS: [&str; 3] = ["BTC_USDT_Perp", "ETH_USDT_Perp", "SOL_USDT_Perp"];
-const MINUTE_NS: u64 = 60_000_000_000;
 const EVIDENCE: &str = "grvt-evidence.json";
 const FAILED_EVIDENCE: &str = "grvt-evidence.failed.json";
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
+const SCAN_CHUNK_ROWS: usize = 100_000;
 const REQUIRED: [Stream; 5] = [
     Stream::Books,
     Stream::Quotes,
@@ -136,8 +141,12 @@ impl Counts {
             AggressorSide::Sell => 2,
         };
         let id = row.trade_id.as_str().as_bytes();
-        let mut hash = price(FNV_OFFSET, row.price);
-        hash = quantity(hash, row.size);
+        let mut hash = fixed(
+            FNV_OFFSET,
+            row.price.raw().to_le_bytes(),
+            row.price.precision,
+        );
+        hash = fixed(hash, row.size.raw().to_le_bytes(), row.size.precision);
         hash = fold(hash, &[side]);
         hash = fold(
             hash,
@@ -148,20 +157,44 @@ impl Counts {
     }
 
     fn add_quote(&mut self, row: &QuoteTick) {
-        let mut hash = price(FNV_OFFSET, row.bid_price);
-        hash = price(hash, row.ask_price);
-        hash = quantity(hash, row.bid_size);
-        hash = quantity(hash, row.ask_size);
+        let mut hash = fixed(
+            FNV_OFFSET,
+            row.bid_price.raw().to_le_bytes(),
+            row.bid_price.precision,
+        );
+        hash = fixed(
+            hash,
+            row.ask_price.raw().to_le_bytes(),
+            row.ask_price.precision,
+        );
+        hash = fixed(
+            hash,
+            row.bid_size.raw().to_le_bytes(),
+            row.bid_size.precision,
+        );
+        hash = fixed(
+            hash,
+            row.ask_size.raw().to_le_bytes(),
+            row.ask_size.precision,
+        );
         self.quotes.add(times(hash, row.ts_event, row.ts_init));
     }
 
     fn add_mark(&mut self, row: &MarkPriceUpdate) {
-        let hash = price(FNV_OFFSET, row.value);
+        let hash = fixed(
+            FNV_OFFSET,
+            row.value.raw().to_le_bytes(),
+            row.value.precision,
+        );
         self.marks.add(times(hash, row.ts_event, row.ts_init));
     }
 
     fn add_index(&mut self, row: &IndexPriceUpdate) {
-        let hash = price(FNV_OFFSET, row.value);
+        let hash = fixed(
+            FNV_OFFSET,
+            row.value.raw().to_le_bytes(),
+            row.value.precision,
+        );
         self.index.add(times(hash, row.ts_event, row.ts_init));
     }
 
@@ -170,17 +203,17 @@ impl Counts {
         let mut hash = fold(FNV_OFFSET, rate.as_bytes());
         hash = fold(hash, &[0xff]);
         hash = match row.interval {
-            Some(minutes) => fold(hash, &[&[1], &minutes.to_le_bytes()[..]].concat()),
+            Some(minutes) => fold(fold(hash, &[1]), &minutes.to_le_bytes()),
             None => fold(hash, &[0]),
         };
         hash = match row.next_funding_ns {
-            Some(ts) => fold(hash, &[&[1], &ts.as_u64().to_le_bytes()[..]].concat()),
+            Some(ts) => fold(fold(hash, &[1]), &ts.as_u64().to_le_bytes()),
             None => fold(hash, &[0]),
         };
         self.funding.add(times(hash, row.ts_event, row.ts_init));
     }
 
-    fn add_batch(&mut self, batch: &OrderBookDeltas) -> anyhow::Result<()> {
+    fn add_batch(&mut self, batch: &OrderBookDeltas) {
         let books = &mut self.books;
         if books.batches == 0 {
             books.digest = FNV_OFFSET;
@@ -204,18 +237,18 @@ impl Counts {
             if delta.action == BookAction::Clear {
                 continue;
             }
-            hash = price(hash, delta.order.price);
-            hash = quantity(hash, delta.order.size);
+            let order = &delta.order;
+            hash = fixed(hash, order.price.raw().to_le_bytes(), order.price.precision);
+            hash = fixed(hash, order.size.raw().to_le_bytes(), order.size.precision);
             hash = times(hash, delta.ts_event, delta.ts_init);
         }
         books.digest = hash;
         books.batches = books.batches.saturating_add(1);
         books.rows = books
             .rows
-            .saturating_add(u64::try_from(batch.deltas.len())?);
+            .saturating_add(u64::try_from(batch.deltas.len()).unwrap_or(u64::MAX));
         books.first_ns = books.first_ns.min(batch.ts_init.as_u64());
         books.last_ns = books.last_ns.max(batch.ts_init.as_u64());
-        Ok(())
     }
 }
 
@@ -275,12 +308,8 @@ fn fold(hash: u64, bytes: &[u8]) -> u64 {
         .fold(hash, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
 }
 
-fn price(hash: u64, value: Price) -> u64 {
-    fold(fold(hash, &value.raw().to_le_bytes()), &[value.precision])
-}
-
-fn quantity(hash: u64, value: Quantity) -> u64 {
-    fold(fold(hash, &value.raw().to_le_bytes()), &[value.precision])
+fn fixed<const N: usize>(hash: u64, raw: [u8; N], precision: u8) -> u64 {
+    fold(fold(hash, &raw), &[precision])
 }
 
 fn times(hash: u64, ts_event: UnixNanos, ts_init: UnixNanos) -> u64 {
@@ -312,16 +341,13 @@ impl Recorder {
         }
     }
 
-    fn count(
-        &self,
-        id: InstrumentId,
-        add: impl FnOnce(&mut Counts) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+    fn count(&self, id: InstrumentId, add: impl FnOnce(&mut Counts)) -> anyhow::Result<()> {
         let mut evidence = self
             .evidence
             .lock()
             .map_err(|_| anyhow::anyhow!("GRVT evidence lock poisoned"))?;
-        add(evidence.entry(id).or_default())
+        add(evidence.entry(id).or_default());
+        Ok(())
     }
 }
 
@@ -358,17 +384,11 @@ impl DataActor for Recorder {
     }
 
     fn on_trade(&mut self, value: &TradeTick) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| {
-            c.add_trade(value);
-            Ok(())
-        })
+        self.count(value.instrument_id, |c| c.add_trade(value))
     }
 
     fn on_quote(&mut self, value: &QuoteTick) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| {
-            c.add_quote(value);
-            Ok(())
-        })
+        self.count(value.instrument_id, |c| c.add_quote(value))
     }
 
     fn on_book_deltas(&mut self, value: &OrderBookDeltas) -> anyhow::Result<()> {
@@ -376,55 +396,187 @@ impl DataActor for Recorder {
     }
 
     fn on_mark_price(&mut self, value: &MarkPriceUpdate) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| {
-            c.add_mark(value);
-            Ok(())
-        })
+        self.count(value.instrument_id, |c| c.add_mark(value))
     }
 
     fn on_index_price(&mut self, value: &IndexPriceUpdate) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| {
-            c.add_index(value);
-            Ok(())
-        })
+        self.count(value.instrument_id, |c| c.add_index(value))
     }
 
     fn on_funding_rate(&mut self, value: &FundingRateUpdate) -> anyhow::Result<()> {
-        self.count(value.instrument_id, |c| {
-            c.add_funding(value);
-            Ok(())
-        })
+        self.count(value.instrument_id, |c| c.add_funding(value))
     }
 }
 
-fn catalog_counts(dir: &str) -> anyhow::Result<BTreeMap<InstrumentId, Counts>> {
+#[derive(Debug, Default)]
+struct BookCheck {
+    pending: Vec<OrderBookDelta>,
+    book: Option<OrderBook>,
+    last: Option<u64>,
+    batches: usize,
+    snapshots: usize,
+    crossed: usize,
+}
+
+impl BookCheck {
+    fn frame(&mut self, row: OrderBookDelta) -> anyhow::Result<Option<OrderBookDeltas>> {
+        let id = row.instrument_id;
+        anyhow::ensure!(
+            self.pending.is_empty() || row.action != BookAction::Clear,
+            "Clear inside a GRVT batch for {id}"
+        );
+        anyhow::ensure!(
+            self.pending
+                .first()
+                .is_none_or(|first| first.sequence == row.sequence),
+            "mixed sequences inside a GRVT batch for {id}"
+        );
+        self.pending.push(row);
+        if row.flags & crate::F_LAST == 0 {
+            return Ok(None);
+        }
+        let deltas = OrderBookDeltas::new_checked(id, std::mem::take(&mut self.pending))?;
+        let snapshot = deltas
+            .deltas
+            .first()
+            .is_some_and(|delta| delta.action == BookAction::Clear);
+        anyhow::ensure!(
+            snapshot || self.batches > 0,
+            "GRVT update before the first snapshot for {id}"
+        );
+        anyhow::ensure!(
+            self.last
+                .is_none_or(|previous| previous < deltas.sequence
+                    || (snapshot && previous == deltas.sequence)),
+            "GRVT book sequence did not increase for {id} at {}",
+            deltas.sequence
+        );
+        self.last = Some(deltas.sequence);
+        self.batches = self.batches.saturating_add(1);
+        if snapshot {
+            self.snapshots = self.snapshots.saturating_add(1);
+        }
+        Ok(Some(deltas))
+    }
+
+    fn rebuild(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
+        let book = self
+            .book
+            .get_or_insert_with(|| OrderBook::new(deltas.instrument_id, BookType::L2_MBP));
+        book.apply_deltas(deltas)?;
+        if let (Some(bid), Some(ask)) = (book.best_bid_price(), book.best_ask_price())
+            && bid >= ask
+        {
+            self.crossed = self.crossed.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
+fn finish_books(checks: HashMap<InstrumentId, BookCheck>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        checks.values().all(|check| check.pending.is_empty()),
+        "incomplete GRVT batch in catalog"
+    );
+    let checks: BTreeMap<_, _> = checks
+        .into_iter()
+        .filter(|(_, check)| check.book.is_some())
+        .collect();
+    for (id, check) in &checks {
+        log::info!(
+            "GRVT {id}: {} book batches, {} snapshots, {} crossed",
+            check.batches,
+            check.snapshots,
+            check.crossed
+        );
+    }
+    let crossed: usize = checks.values().map(|check| check.crossed).sum();
+    anyhow::ensure!(crossed == 0, "{crossed} crossed GRVT book states");
+    Ok(())
+}
+
+pub(crate) fn check_books(rows: Vec<OrderBookDelta>) -> anyhow::Result<Vec<OrderBookDeltas>> {
+    let mut checks = HashMap::<InstrumentId, BookCheck>::new();
+    let mut batches = Vec::new();
+    for row in rows {
+        if let Some(batch) = checks.entry(row.instrument_id).or_default().frame(row)? {
+            batches.push(batch);
+        }
+    }
+    finish_books(checks)?;
+    Ok(batches)
+}
+
+#[derive(Debug, Default)]
+struct Scan {
+    counts: BTreeMap<InstrumentId, Counts>,
+    trades: Vec<TradeTick>,
+}
+
+fn scan(dir: &str, chunk_rows: usize, keep_trades: bool) -> anyhow::Result<Scan> {
     let mut catalog = crate::open_catalog(dir);
-    let mut counts = BTreeMap::<InstrumentId, Counts>::new();
-    for row in catalog.trade_ticks(None, None, None)? {
-        counts.entry(row.instrument_id).or_default().add_trade(&row);
+    let mut result = Scan::default();
+    let mut books = HashMap::<InstrumentId, BookCheck>::new();
+    for data_type in [
+        NautilusDataType::TradeTick,
+        NautilusDataType::QuoteTick,
+        NautilusDataType::MarkPriceUpdate,
+        NautilusDataType::IndexPriceUpdate,
+        NautilusDataType::FundingRateUpdate,
+        NautilusDataType::OrderBookDelta,
+    ] {
+        let query = CatalogQuery::new(data_type.clone());
+        let mut session = catalog.query_batch_session(&query, Some(chunk_rows))?;
+        while let Some(chunk) = session.next_batch()? {
+            let counts = &mut result.counts;
+            match chunk {
+                DataBatch::Trade(rows) => {
+                    for row in rows.iter() {
+                        counts.entry(row.instrument_id).or_default().add_trade(row);
+                    }
+                    if keep_trades {
+                        result.trades.extend_from_slice(&rows);
+                    }
+                }
+                DataBatch::Quote(rows) => {
+                    for row in rows.iter() {
+                        counts.entry(row.instrument_id).or_default().add_quote(row);
+                    }
+                }
+                DataBatch::MarkPrice(rows) => {
+                    for row in rows.iter() {
+                        counts.entry(row.instrument_id).or_default().add_mark(row);
+                    }
+                }
+                DataBatch::IndexPrice(rows) => {
+                    for row in rows.iter() {
+                        counts.entry(row.instrument_id).or_default().add_index(row);
+                    }
+                }
+                DataBatch::FundingRate(rows) => {
+                    for row in rows.iter() {
+                        counts
+                            .entry(row.instrument_id)
+                            .or_default()
+                            .add_funding(row);
+                    }
+                }
+                DataBatch::BookDelta(rows) => {
+                    for &row in rows.iter() {
+                        let id = row.instrument_id;
+                        let check = books.entry(id).or_default();
+                        if let Some(batch) = check.frame(row)? {
+                            check.rebuild(&batch)?;
+                            counts.entry(id).or_default().add_batch(&batch);
+                        }
+                    }
+                }
+                _ => anyhow::bail!("GRVT catalog query for {data_type} returned another type"),
+            }
+        }
     }
-    for row in catalog.quote_ticks(None, None, None)? {
-        counts.entry(row.instrument_id).or_default().add_quote(&row);
-    }
-    for row in catalog.query::<MarkPriceUpdate>(None, None, None, None, None, true)? {
-        counts.entry(row.instrument_id).or_default().add_mark(&row);
-    }
-    for row in catalog.query::<IndexPriceUpdate>(None, None, None, None, None, true)? {
-        counts.entry(row.instrument_id).or_default().add_index(&row);
-    }
-    for row in catalog.funding_rates(None, None, None)? {
-        counts
-            .entry(row.instrument_id)
-            .or_default()
-            .add_funding(&row);
-    }
-    for batch in check_books(catalog.order_book_deltas(None, None, None)?)? {
-        counts
-            .entry(batch.instrument_id)
-            .or_default()
-            .add_batch(&batch)?;
-    }
-    Ok(counts)
+    finish_books(books)?;
+    Ok(result)
 }
 
 fn verify(evidence: &Evidence, catalog: &BTreeMap<InstrumentId, Counts>) -> anyhow::Result<()> {
@@ -480,14 +632,15 @@ fn verify(evidence: &Evidence, catalog: &BTreeMap<InstrumentId, Counts>) -> anyh
 fn verify_catalog(
     dir: &str,
     evidence: &Evidence,
-) -> anyhow::Result<BTreeMap<InstrumentId, Counts>> {
-    let catalog = catalog_counts(dir)?;
-    verify(evidence, &catalog)?;
-    Ok(catalog)
+    keep_trades: bool,
+) -> anyhow::Result<Vec<TradeTick>> {
+    let catalog = scan(dir, SCAN_CHUNK_ROWS, keep_trades)?;
+    verify(evidence, &catalog.counts)?;
+    Ok(catalog.trades)
 }
 
 fn finish_recording(dir: &str, evidence: &Evidence) -> anyhow::Result<()> {
-    let result = verify_catalog(dir, evidence);
+    let result = verify_catalog(dir, evidence, false);
     let name = if result.is_ok() {
         EVIDENCE
     } else {
@@ -590,7 +743,7 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
 }
 
 fn verify_replay(dir: &str) -> anyhow::Result<()> {
-    verify_catalog(dir, &Evidence::read(dir)?).map(drop)
+    verify_catalog(dir, &Evidence::read(dir)?, false).map(drop)
 }
 
 pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
@@ -598,94 +751,14 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
     crate::ondo::replay_venue(dir, GRVT)
 }
 
-#[derive(Debug, Default)]
-struct BookStats {
-    snapshots: usize,
-    batches: usize,
-    crossed: usize,
-}
-
-pub(crate) fn check_books(rows: Vec<OrderBookDelta>) -> anyhow::Result<Vec<OrderBookDeltas>> {
-    let mut pending = HashMap::<InstrumentId, Vec<OrderBookDelta>>::new();
-    let mut books = HashMap::new();
-    let mut last_sequence = HashMap::<InstrumentId, u64>::new();
-    let mut stats = BTreeMap::<InstrumentId, BookStats>::new();
-    let mut result = Vec::new();
-    for row in rows {
-        let id = row.instrument_id;
-        let batch = pending.entry(id).or_default();
-        anyhow::ensure!(
-            batch.is_empty() || row.action != BookAction::Clear,
-            "Clear inside a GRVT batch for {id}"
-        );
-        anyhow::ensure!(
-            batch
-                .first()
-                .is_none_or(|first| first.sequence == row.sequence),
-            "mixed sequences inside a GRVT batch for {id}"
-        );
-        batch.push(row);
-        if row.flags & crate::F_LAST == 0 {
-            continue;
-        }
-        let deltas = OrderBookDeltas::new_checked(id, std::mem::take(batch))?;
-        let snapshot = deltas
-            .deltas
-            .first()
-            .is_some_and(|delta| delta.action == BookAction::Clear);
-        anyhow::ensure!(
-            snapshot || books.contains_key(&id),
-            "GRVT update before the first snapshot for {id}"
-        );
-        anyhow::ensure!(
-            last_sequence
-                .insert(id, deltas.sequence)
-                .is_none_or(|previous| previous < deltas.sequence
-                    || (snapshot && previous == deltas.sequence)),
-            "GRVT book sequence did not increase for {id} at {}",
-            deltas.sequence
-        );
-        let book = books
-            .entry(id)
-            .or_insert_with(|| OrderBook::new(id, BookType::L2_MBP));
-        book.apply_deltas(&deltas)?;
-        let entry = stats.entry(id).or_default();
-        entry.batches = entry.batches.saturating_add(1);
-        if snapshot {
-            entry.snapshots = entry.snapshots.saturating_add(1);
-        }
-        if let (Some(bid), Some(ask)) = (book.best_bid_price(), book.best_ask_price())
-            && bid >= ask
-        {
-            entry.crossed = entry.crossed.saturating_add(1);
-        }
-        result.push(deltas);
-    }
-    anyhow::ensure!(
-        pending.values().all(Vec::is_empty),
-        "incomplete GRVT batch in catalog"
-    );
-    let crossed: usize = stats.values().map(|entry| entry.crossed).sum();
-    for (id, entry) in &stats {
-        log::info!(
-            "GRVT {id}: {} book batches, {} snapshots, {} crossed",
-            entry.batches,
-            entry.snapshots,
-            entry.crossed
-        );
-    }
-    anyhow::ensure!(crossed == 0, "{crossed} crossed GRVT book states");
-    Ok(result)
-}
-
 fn minute(ts: UnixNanos) -> u64 {
-    ts.as_u64() / MINUTE_NS
+    ts.as_u64() / NANOSECONDS_IN_MINUTE
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Plan {
     ids: BTreeSet<InstrumentId>,
-    minutes: std::ops::Range<u64>,
+    minutes: Range<u64>,
 }
 
 fn plan(
@@ -724,9 +797,10 @@ fn plan(
 
 pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
     let evidence = Evidence::read(dir)?;
-    let catalog = verify_catalog(dir, &evidence)?;
-    let trades = crate::open_catalog(dir).trade_ticks(None, None, None)?;
-    let Plan { ids, minutes } = plan(&evidence, &catalog, &trades)?;
+    let catalog = scan(dir, SCAN_CHUNK_ROWS, true)?;
+    verify(&evidence, &catalog.counts)?;
+    let trades = catalog.trades;
+    let Plan { ids, minutes } = plan(&evidence, &catalog.counts, &trades)?;
     let config = GrvtDataClientConfig::default();
     let http = GrvtHttpClient::new(&config.url_http, config.io_timeout_secs)?;
     let specs: HashMap<_, _> = http
@@ -772,10 +846,15 @@ pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn bounds(minutes: &std::ops::Range<u64>) -> (UnixNanos, UnixNanos) {
+fn bounds(minutes: &Range<u64>) -> (UnixNanos, UnixNanos) {
     (
-        UnixNanos::from(minutes.start.saturating_mul(MINUTE_NS)),
-        UnixNanos::from(minutes.end.saturating_mul(MINUTE_NS).saturating_sub(1)),
+        UnixNanos::from(minutes.start.saturating_mul(NANOSECONDS_IN_MINUTE)),
+        UnixNanos::from(
+            minutes
+                .end
+                .saturating_mul(NANOSECONDS_IN_MINUTE)
+                .saturating_sub(1),
+        ),
     )
 }
 
@@ -799,7 +878,7 @@ impl Reconciliation {
         trades: &[TradeTick],
         venue: Vec<TradeTick>,
         candles: &HashMap<u64, u64>,
-        minutes: std::ops::Range<u64>,
+        minutes: Range<u64>,
     ) -> Self {
         let (from, to) = bounds(&minutes);
         let recorded: Vec<&TradeTick> = trades
@@ -890,7 +969,7 @@ fn by_minute(times: impl Iterator<Item = UnixNanos>) -> BTreeMap<u64, u64> {
 }
 
 fn check_minutes(
-    minutes: std::ops::Range<u64>,
+    minutes: Range<u64>,
     ours: &BTreeMap<u64, u64>,
     theirs: &BTreeMap<u64, u64>,
     candles: &HashMap<u64, u64>,
@@ -924,6 +1003,7 @@ mod tests {
     use nautilus_model::{
         data::{BookOrder, Data, HasTsInit},
         identifiers::TradeId,
+        types::{Price, Quantity},
     };
 
     use super::*;
@@ -1080,7 +1160,7 @@ mod tests {
                     counts
                         .entry(batch.instrument_id)
                         .or_default()
-                        .add_batch(batch)?;
+                        .add_batch(batch);
                 }
                 for row in fixture.rows.iter().rev() {
                     let entry = counts.entry(row.instrument_id()).or_default();
@@ -1163,9 +1243,12 @@ mod tests {
         assert!(dir.join(EVIDENCE).exists());
         assert!(!dir.join(FAILED_EVIDENCE).exists());
         verify_replay(&recording.dir)?;
+        let counts = scan(&recording.dir, SCAN_CHUNK_ROWS, false)?.counts;
+        assert_eq!(counts, Fixture::live(&fixtures)?);
         assert_eq!(
-            catalog_counts(&recording.dir)?,
-            catalog_counts(&recording.dir)?
+            counts,
+            scan(&recording.dir, 1, true)?.counts,
+            "one-row chunks split every batch"
         );
         Ok(())
     }
@@ -1293,9 +1376,12 @@ mod tests {
         };
         let trades = vec![trade("BTC_USDT_Perp")?];
         let plan = plan(&evidence, &catalog, &trades)?;
-        let first = (T0 + 10 * SECOND) / MINUTE_NS + 1;
+        let first = (T0 + 10 * SECOND) / NANOSECONDS_IN_MINUTE + 1;
         assert_eq!(plan.ids, evidence.instruments);
-        assert_eq!(plan.minutes, first..(T0 + 150 * SECOND) / MINUTE_NS);
+        assert_eq!(
+            plan.minutes,
+            first..(T0 + 150 * SECOND) / NANOSECONDS_IN_MINUTE
+        );
         let eth = instrument_id("ETH_USDT_Perp")?;
         let mut no_eth_books = catalog.clone();
         if let Some(counts) = no_eth_books.get_mut(&eth) {
@@ -1314,12 +1400,29 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_keeps_the_trades_it_verified() -> anyhow::Result<()> {
+        let fixtures = both()?;
+        let recording = record(&["BTC_USDT_Perp", "ETH_USDT_Perp"], &fixtures, &fixtures)?;
+        recording.result?;
+        let evidence = Evidence::read(&recording.dir)?;
+        let mut kept = verify_catalog(&recording.dir, &evidence, true)?;
+        let mut stored = crate::open_catalog(&recording.dir).trade_ticks(None, None, None)?;
+        let key = |trade: &TradeTick| (trade.instrument_id, trade.ts_init, trade.trade_id);
+        kept.sort_by_key(key);
+        stored.sort_by_key(key);
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept, stored);
+        assert_eq!(verify_catalog(&recording.dir, &evidence, false)?, []);
+        Ok(())
+    }
+
+    #[test]
     fn reconciliation_counts_every_difference() -> anyhow::Result<()> {
         let id = instrument_id("BTC_USDT_Perp")?;
-        let start = T0 / MINUTE_NS + 1;
+        let start = T0 / NANOSECONDS_IN_MINUTE + 1;
         let minutes = start..start + 2;
         let trade = |trade_id: &str, offset: u64| {
-            let ts = UnixNanos::from(start * MINUTE_NS + offset);
+            let ts = UnixNanos::from(start * NANOSECONDS_IN_MINUTE + offset);
             TradeTick::new(
                 id,
                 Price::from("100.0"),
@@ -1333,7 +1436,7 @@ mod tests {
         let venue = vec![
             trade("1-1", 1),
             trade("1-2", 2),
-            trade("2-1", MINUTE_NS + 1),
+            trade("2-1", NANOSECONDS_IN_MINUTE + 1),
         ];
         let candles = HashMap::from([(start, 2), (start + 1, 1)]);
         let run = |ours: &[TradeTick]| {
@@ -1346,7 +1449,7 @@ mod tests {
                 ..trade("1-1", 1)
             },
             trade("1-2", 2),
-            trade("2-1", MINUTE_NS + 1),
+            trade("2-1", NANOSECONDS_IN_MINUTE + 1),
         ];
         assert_eq!(run(&changed), 1, "changed price");
         let mut duplicate = venue.clone();
@@ -1390,7 +1493,7 @@ mod tests {
         let digest = |batches: &[(u64, &str, u64)]| -> anyhow::Result<Books> {
             let mut counts = Counts::default();
             for &(sequence, price, seconds) in batches {
-                counts.add_batch(&batch(sequence, price, seconds)?)?;
+                counts.add_batch(&batch(sequence, price, seconds)?);
             }
             Ok(counts.books)
         };
@@ -1426,10 +1529,146 @@ mod tests {
                         5,
                     )?,
                 ],
-            )?)?;
+            )?);
             Ok(counts.books)
         };
         assert_ne!(pair(4)?, pair(5)?, "an inner delta's time moved");
+        Ok(())
+    }
+
+    fn book(
+        sequence: u64,
+        seconds: u64,
+        bid: &str,
+        ask: &str,
+    ) -> anyhow::Result<Vec<OrderBookDelta>> {
+        let id = instrument_id("BTC_USDT_Perp")?;
+        let snapshot = nt_dex_aster::common::F_SNAPSHOT;
+        Ok(vec![
+            OrderBookDelta::clear(id, sequence, at(seconds), at(seconds)),
+            delta(
+                id,
+                BookAction::Add,
+                OrderSide::Buy,
+                bid,
+                snapshot,
+                sequence,
+                seconds,
+            )?,
+            delta(
+                id,
+                BookAction::Add,
+                OrderSide::Sell,
+                ask,
+                snapshot | crate::F_LAST,
+                sequence,
+                seconds,
+            )?,
+        ])
+    }
+
+    fn update(sequence: u64, seconds: u64, flags: u8) -> anyhow::Result<OrderBookDelta> {
+        let id = instrument_id("BTC_USDT_Perp")?;
+        delta(
+            id,
+            BookAction::Update,
+            OrderSide::Buy,
+            "100.5",
+            flags,
+            sequence,
+            seconds,
+        )
+    }
+
+    fn scanned(rows: Vec<OrderBookDelta>) -> anyhow::Result<anyhow::Result<Scan>> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().to_str().context("temp path is not UTF-8")?;
+        let data: Vec<Data> = rows.into_iter().map(Data::BookDelta).collect();
+        crate::open_catalog(dir).write_data_enum(&data, None, None, None)?;
+        Ok(scan(dir, 2, false))
+    }
+
+    #[test]
+    fn book_checks_reject_broken_batches_and_crossed_books() -> anyhow::Result<()> {
+        let id = instrument_id("BTC_USDT_Perp")?;
+        let last = crate::F_LAST;
+        let good = [
+            book(10, 1, "100.0", "101.0")?,
+            vec![update(11, 2, last)?],
+            book(11, 3, "100.0", "101.0")?,
+        ]
+        .concat();
+        let scan = scanned(good.clone())??;
+        assert_eq!(
+            scan.counts.get(&id).map(|counts| counts.books.batches),
+            Some(3)
+        );
+        assert_eq!(
+            check_books(good)?.len(),
+            3,
+            "the replay framing keeps every batch"
+        );
+        let cases = [
+            (
+                "update before the first snapshot",
+                "update before the first snapshot",
+                [vec![update(11, 1, last)?], book(12, 2, "100.0", "101.0")?].concat(),
+            ),
+            (
+                "sequence repeated by an update",
+                "did not increase",
+                [book(10, 1, "100.0", "101.0")?, vec![update(10, 2, last)?]].concat(),
+            ),
+            (
+                "sequence went back",
+                "did not increase",
+                [
+                    book(10, 1, "100.0", "101.0")?,
+                    book(9, 2, "100.0", "101.0")?,
+                ]
+                .concat(),
+            ),
+            (
+                "Clear inside a batch",
+                "Clear inside",
+                [vec![update(10, 1, 0)?], book(10, 1, "100.0", "101.0")?].concat(),
+            ),
+            (
+                "mixed sequences in a batch",
+                "mixed sequences",
+                [
+                    book(10, 1, "100.0", "101.0")?,
+                    vec![update(11, 2, 0)?, update(12, 2, last)?],
+                ]
+                .concat(),
+            ),
+            (
+                "incomplete batch",
+                "incomplete GRVT batch",
+                [book(10, 1, "100.0", "101.0")?, vec![update(11, 2, 0)?]].concat(),
+            ),
+            (
+                "crossed book",
+                "crossed GRVT book",
+                book(10, 1, "101.0", "100.0")?,
+            ),
+        ];
+        for (name, reason, rows) in cases {
+            let error = scanned(rows.clone())?
+                .err()
+                .map(|error| format!("{error:#}"));
+            assert!(
+                error.as_deref().is_some_and(|error| error.contains(reason)),
+                "{name}: scan gave {error:?}"
+            );
+            if name != "crossed book" {
+                let error = check_books(rows).err().map(|error| format!("{error:#}"));
+                assert!(
+                    error.as_deref().is_some_and(|error| error.contains(reason)),
+                    "{name}: replay framing gave {error:?}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1442,8 +1681,8 @@ mod tests {
             Quantity::from("0.000552948"),
             AggressorSide::Buy,
             TradeId::new("1-1"),
-            UnixNanos::from(MINUTE_NS),
-            UnixNanos::from(MINUTE_NS),
+            UnixNanos::from(NANOSECONDS_IN_MINUTE),
+            UnixNanos::from(NANOSECONDS_IN_MINUTE),
         );
         assert!(same_trade(&trade, &trade));
         for other in [
@@ -1460,7 +1699,7 @@ mod tests {
                 ..trade
             },
             TradeTick {
-                ts_event: UnixNanos::from(MINUTE_NS + 1),
+                ts_event: UnixNanos::from(NANOSECONDS_IN_MINUTE + 1),
                 ..trade
             },
         ] {
@@ -1482,7 +1721,7 @@ mod tests {
         stored.order.size = Quantity::new(0.0, 9);
         let digest = |delta: OrderBookDelta| -> anyhow::Result<u64> {
             let mut counts = Counts::default();
-            counts.add_batch(&OrderBookDeltas::new_checked(id, vec![delta])?)?;
+            counts.add_batch(&OrderBookDeltas::new_checked(id, vec![delta])?);
             Ok(counts.books.digest)
         };
         assert_eq!(digest(live)?, digest(stored)?);
