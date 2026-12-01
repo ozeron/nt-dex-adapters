@@ -1,6 +1,12 @@
-//! Native GRVT market identity, fixed-point parsing and wire timestamps.
+//! Native GRVT market identity, the shared instrument specs, fixed-point parsing and wire
+//! timestamps.
 //! Prices and sizes must sit exactly on the instrument tick and base-decimal step; reference
 //! prices (mark, index) keep GRVT's nine published decimals at precision 9.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
@@ -10,11 +16,44 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
+use crate::parse::TickSpec;
+
 pub const GRVT: &str = "GRVT";
 pub(crate) const REFERENCE_DECIMALS: u8 = 9;
 
 pub(crate) fn venue() -> Venue {
     Venue::new(GRVT)
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Specs(Arc<RwLock<HashMap<String, TickSpec>>>);
+
+impl Specs {
+    pub(crate) fn get(&self, symbol: &str) -> anyhow::Result<Option<TickSpec>> {
+        self.read(|specs| specs.get(symbol).copied())
+    }
+
+    pub(crate) fn read<R>(
+        &self,
+        f: impl FnOnce(&HashMap<String, TickSpec>) -> R,
+    ) -> anyhow::Result<R> {
+        let specs = self
+            .0
+            .read()
+            .map_err(|_| anyhow::anyhow!("GRVT specs lock poisoned"))?;
+        Ok(f(&specs))
+    }
+
+    pub(crate) fn write<R>(
+        &self,
+        f: impl FnOnce(&mut HashMap<String, TickSpec>) -> R,
+    ) -> anyhow::Result<R> {
+        let mut specs = self
+            .0
+            .write()
+            .map_err(|_| anyhow::anyhow!("GRVT specs lock poisoned"))?;
+        Ok(f(&mut specs))
+    }
 }
 
 pub fn instrument_id(instrument: &str) -> anyhow::Result<InstrumentId> {

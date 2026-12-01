@@ -10,7 +10,7 @@
 use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::{Bar, BarType, FundingRateUpdate, TradeTick},
+    data::{Bar, BarType, FundingRateUpdate, TradeTick, bar::get_bar_interval_ns},
     enums::{BarAggregation, BookType, PriceType},
     orderbook::OrderBook,
     types::{Price, Quantity},
@@ -22,11 +22,6 @@ use crate::{
     common::{nanos, percent_rate, price},
     parse::{Text, TickSpec, TradeKey, WireBook, WireTrade},
 };
-
-pub(crate) const MINUTE: u64 = 60_000_000_000;
-const HOUR: u64 = 60 * MINUTE;
-const DAY: u64 = 24 * HOUR;
-const WEEK: u64 = 7 * DAY;
 
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -59,27 +54,28 @@ pub(crate) fn bar_interval(bar_type: BarType) -> anyhow::Result<(&'static str, u
             && spec.price_type == PriceType::Last,
         "GRVT klines require standard external LAST bars"
     );
-    Ok(match (spec.aggregation, spec.step.get()) {
-        (BarAggregation::Minute, 1) => ("CI_1_M", MINUTE),
-        (BarAggregation::Minute, 3) => ("CI_3_M", 3 * MINUTE),
-        (BarAggregation::Minute, 5) => ("CI_5_M", 5 * MINUTE),
-        (BarAggregation::Minute, 15) => ("CI_15_M", 15 * MINUTE),
-        (BarAggregation::Minute, 30) => ("CI_30_M", 30 * MINUTE),
-        (BarAggregation::Hour, 1) => ("CI_1_H", HOUR),
-        (BarAggregation::Hour, 2) => ("CI_2_H", 2 * HOUR),
-        (BarAggregation::Hour, 4) => ("CI_4_H", 4 * HOUR),
-        (BarAggregation::Hour, 6) => ("CI_6_H", 6 * HOUR),
-        (BarAggregation::Hour, 8) => ("CI_8_H", 8 * HOUR),
-        (BarAggregation::Hour, 12) => ("CI_12_H", 12 * HOUR),
-        (BarAggregation::Day, 1) => ("CI_1_D", DAY),
-        (BarAggregation::Day, 3) => ("CI_3_D", 3 * DAY),
-        (BarAggregation::Day, 5) => ("CI_5_D", 5 * DAY),
-        (BarAggregation::Week, 1) => ("CI_1_W", WEEK),
-        (BarAggregation::Week, 2) => ("CI_2_W", 2 * WEEK),
-        (BarAggregation::Week, 3) => ("CI_3_W", 3 * WEEK),
-        (BarAggregation::Week, 4) => ("CI_4_W", 4 * WEEK),
+    let code = match (spec.aggregation, spec.step.get()) {
+        (BarAggregation::Minute, 1) => "CI_1_M",
+        (BarAggregation::Minute, 3) => "CI_3_M",
+        (BarAggregation::Minute, 5) => "CI_5_M",
+        (BarAggregation::Minute, 15) => "CI_15_M",
+        (BarAggregation::Minute, 30) => "CI_30_M",
+        (BarAggregation::Hour, 1) => "CI_1_H",
+        (BarAggregation::Hour, 2) => "CI_2_H",
+        (BarAggregation::Hour, 4) => "CI_4_H",
+        (BarAggregation::Hour, 6) => "CI_6_H",
+        (BarAggregation::Hour, 8) => "CI_8_H",
+        (BarAggregation::Hour, 12) => "CI_12_H",
+        (BarAggregation::Day, 1) => "CI_1_D",
+        (BarAggregation::Day, 3) => "CI_3_D",
+        (BarAggregation::Day, 5) => "CI_5_D",
+        (BarAggregation::Week, 1) => "CI_1_W",
+        (BarAggregation::Week, 2) => "CI_2_W",
+        (BarAggregation::Week, 3) => "CI_3_W",
+        (BarAggregation::Week, 4) => "CI_4_W",
         _ => anyhow::bail!("unsupported GRVT kline interval {bar_type}"),
-    })
+    };
+    Ok((code, get_bar_interval_ns(&bar_type).as_u64()))
 }
 
 pub(crate) fn book(body: &[u8], spec: TickSpec, depth: Option<usize>) -> anyhow::Result<OrderBook> {
@@ -248,27 +244,10 @@ pub(crate) fn funding(body: &[u8], spec: TickSpec) -> anyhow::Result<Page<u64, F
 
 #[cfg(test)]
 mod tests {
+    use nautilus_core::datetime::{NANOSECONDS_IN_DAY, NANOSECONDS_IN_MINUTE};
+
     use super::*;
-
-    #[derive(Deserialize)]
-    struct Capture {
-        ts_recv_ns: u64,
-        raw: String,
-    }
-
-    fn fixture(text: &str) -> anyhow::Result<(UnixNanos, String)> {
-        let row: Capture = serde_json::from_str(text.lines().next().context("empty fixture")?)?;
-        Ok((UnixNanos::from(row.ts_recv_ns), row.raw))
-    }
-
-    fn spec(name: &str) -> anyhow::Result<TickSpec> {
-        let (received, raw) = fixture(include_str!("../test_data/all-instruments.jsonl"))?;
-        crate::parse::instruments(raw.as_bytes(), received)?
-            .into_iter()
-            .find(|listing| listing.spec.id.symbol.as_str() == name)
-            .map(|listing| listing.spec)
-            .context("missing fixture instrument")
-    }
+    use crate::fixtures::{first as fixture, spec};
 
     #[test]
     fn rest_book_is_ordered_and_trimmed() -> anyhow::Result<()> {
@@ -321,7 +300,7 @@ mod tests {
         );
         assert_eq!(
             traded.bar.ts_event.as_u64() - traded.open_time.as_u64(),
-            MINUTE
+            NANOSECONDS_IN_MINUTE
         );
         Ok(())
     }
@@ -368,9 +347,25 @@ mod tests {
             ("4-WEEK", "CI_4_W", 4),
         ] {
             let bar_type: BarType = format!("BTC_USDT_Perp.GRVT-{bar}-LAST-EXTERNAL").parse()?;
-            assert_eq!(bar_interval(bar_type)?, (interval, weeks * WEEK));
+            assert_eq!(
+                bar_interval(bar_type)?,
+                (interval, weeks * 7 * NANOSECONDS_IN_DAY)
+            );
         }
         Ok(())
+    }
+
+    fn trimmed_len(
+        mut response: nautilus_common::messages::data::DataResponse,
+    ) -> anyhow::Result<usize> {
+        use nautilus_common::messages::data::DataResponse;
+        response.trim_to_bounds();
+        Ok(match response {
+            DataResponse::Trades(trimmed) => trimmed.data.len(),
+            DataResponse::Bars(trimmed) => trimmed.data.len(),
+            DataResponse::FundingRates(trimmed) => trimmed.data.len(),
+            _ => anyhow::bail!("unexpected response"),
+        })
     }
 
     #[test]
@@ -396,7 +391,7 @@ mod tests {
             .map(|(_, _, tick)| tick)
             .collect();
         let (start, end) = bounds(&ticks.iter().map(|t| t.ts_event).collect::<Vec<_>>())?;
-        let mut response = DataResponse::Trades(TradesResponse::new(
+        let response = DataResponse::Trades(TradesResponse::new(
             UUID4::new(),
             client,
             spec.id,
@@ -406,11 +401,7 @@ mod tests {
             UnixNanos::from(u64::MAX),
             None,
         ));
-        response.trim_to_bounds();
-        let DataResponse::Trades(trimmed) = response else {
-            anyhow::bail!("trades")
-        };
-        assert_eq!(trimmed.data.len(), ticks.len());
+        assert_eq!(trimmed_len(response)?, ticks.len());
 
         let bar_type: BarType = "BTC_USDT_Perp.GRVT-1-MINUTE-LAST-EXTERNAL".parse()?;
         let (_, raw) = fixture(include_str!("../test_data/rest-kline-BTC.jsonl"))?;
@@ -420,7 +411,7 @@ mod tests {
             .map(|(_, _, candle)| candle.bar)
             .collect();
         let (start, end) = bounds(&bars.iter().map(|b| b.ts_event).collect::<Vec<_>>())?;
-        let mut response = DataResponse::Bars(BarsResponse::new(
+        let response = DataResponse::Bars(BarsResponse::new(
             UUID4::new(),
             client,
             bar_type,
@@ -430,11 +421,7 @@ mod tests {
             UnixNanos::from(u64::MAX),
             None,
         ));
-        response.trim_to_bounds();
-        let DataResponse::Bars(trimmed) = response else {
-            anyhow::bail!("bars")
-        };
-        assert_eq!(trimmed.data.len(), bars.len());
+        assert_eq!(trimmed_len(response)?, bars.len());
 
         let (_, raw) = fixture(include_str!("../test_data/rest-funding-BTC.jsonl"))?;
         let rates: Vec<_> = funding(raw.as_bytes(), spec)?
@@ -443,7 +430,7 @@ mod tests {
             .map(|(_, _, rate)| rate)
             .collect();
         let (start, end) = bounds(&rates.iter().map(|r| r.ts_event).collect::<Vec<_>>())?;
-        let mut response = DataResponse::FundingRates(FundingRatesResponse::new(
+        let response = DataResponse::FundingRates(FundingRatesResponse::new(
             UUID4::new(),
             client,
             spec.id,
@@ -453,11 +440,7 @@ mod tests {
             UnixNanos::from(u64::MAX),
             None,
         ));
-        response.trim_to_bounds();
-        let DataResponse::FundingRates(trimmed) = response else {
-            anyhow::bail!("funding")
-        };
-        assert_eq!(trimmed.data.len(), rates.len());
+        assert_eq!(trimmed_len(response)?, rates.len());
         Ok(())
     }
 }

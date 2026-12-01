@@ -11,13 +11,14 @@
 //! than dropped. External bars are only available through `request_bars`.
 
 use std::{
-    collections::{HashSet, btree_map::Entry},
+    collections::{HashMap, HashSet, btree_map::Entry},
     num::NonZeroUsize,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use anyhow::Context;
+use jiff::Timestamp;
 use nautilus_common::{
     clients::DataClient,
     live::{get_runtime, runner::try_get_data_event_sender, sender::EventSender},
@@ -35,7 +36,7 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{
-    UUID4, UnixNanos, datetime::datetime_to_unix_nanos, time::get_atomic_clock_realtime,
+    UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
     enums::BookType,
@@ -50,12 +51,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    common::venue,
+    common::{Specs, venue},
     config::GrvtDataClientConfig,
     http::GrvtHttpClient,
     parse::{Channel, Listing, TickSpec},
     rest::BarWindow,
-    websocket::{Demand, Feed, Refresh, Specs},
+    websocket::{Demand, Feed, Refresh},
 };
 
 #[derive(Debug)]
@@ -221,9 +222,10 @@ fn same_spec(a: &TickSpec, b: &TickSpec) -> bool {
 }
 
 pub(crate) fn merge_specs(specs: &Specs, listings: &[Listing]) -> anyhow::Result<Refresh> {
-    let mut current = specs
-        .write()
-        .map_err(|_| anyhow::anyhow!("GRVT specs lock poisoned"))?;
+    specs.write(|current| merge(current, listings))
+}
+
+fn merge(current: &mut HashMap<String, TickSpec>, listings: &[Listing]) -> Refresh {
     let mut update = Refresh::default();
     let mut listed = HashSet::new();
     for listing in listings {
@@ -242,26 +244,22 @@ pub(crate) fn merge_specs(specs: &Specs, listings: &[Listing]) -> anyhow::Result
             .map(|spec| spec.id)
             .collect();
     }
-    Ok(update)
+    update
 }
 
-fn bound<T: std::fmt::Display>(
-    value: Option<T>,
-    nanos: Option<UnixNanos>,
-) -> anyhow::Result<Option<UnixNanos>> {
-    match (value, nanos) {
-        (Some(time), None) => anyhow::bail!("GRVT request bound {time} is before the Unix epoch"),
-        (_, nanos) => Ok(nanos),
-    }
+type Bounds = (Option<UnixNanos>, Option<UnixNanos>);
+
+fn bounds(start: Option<Timestamp>, end: Option<Timestamp>) -> anyhow::Result<Bounds> {
+    Ok((
+        start.map(try_datetime_to_unix_nanos).transpose()?,
+        end.map(try_datetime_to_unix_nanos).transpose()?,
+    ))
 }
 
 fn lookup(specs: &Specs, id: InstrumentId) -> anyhow::Result<TickSpec> {
     anyhow::ensure!(id.venue == venue(), "{id} is not a GRVT instrument");
     specs
-        .read()
-        .map_err(|_| anyhow::anyhow!("GRVT specs lock poisoned"))?
-        .get(id.symbol.as_str())
-        .copied()
+        .get(id.symbol.as_str())?
         .with_context(|| format!("unknown GRVT instrument {id}"))
 }
 
@@ -422,10 +420,7 @@ impl DataClient for GrvtDataClient {
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
         let client = request.client_id.unwrap_or(self.client_id);
-        let (start, end) = (
-            bound(request.start, datetime_to_unix_nanos(request.start))?,
-            bound(request.end, datetime_to_unix_nanos(request.end))?,
-        );
+        let (start, end) = bounds(request.start, request.end)?;
         self.definitions(request.request_id, move |instruments, received| {
             Ok(DataResponse::Instruments(InstrumentsResponse::new(
                 request.request_id,
@@ -450,10 +445,7 @@ impl DataClient for GrvtDataClient {
             anyhow::ensure!(id.venue == venue(), "{id} is not a GRVT instrument");
         }
         let client = request.client_id.unwrap_or(self.client_id);
-        let (start, end) = (
-            bound(request.start, datetime_to_unix_nanos(request.start))?,
-            bound(request.end, datetime_to_unix_nanos(request.end))?,
-        );
+        let (start, end) = bounds(request.start, request.end)?;
         self.definitions(request.request_id, move |instruments, received| {
             let mut found = instruments
                 .into_iter()
@@ -522,8 +514,7 @@ impl DataClient for GrvtDataClient {
             .map(|&id| self.spec(id))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let ids = request.instrument_ids.clone();
-        let start = bound(request.start, datetime_to_unix_nanos(request.start))?;
-        let end = bound(request.end, datetime_to_unix_nanos(request.end))?;
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request.limit.map(NonZeroUsize::get);
         let client = request.client_id.unwrap_or(self.client_id);
         self.response(request.request_id, move |http| async move {
@@ -544,8 +535,7 @@ impl DataClient for GrvtDataClient {
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
         let id = request.single_instrument_id()?;
         let spec = self.spec(id)?;
-        let start = bound(request.start, datetime_to_unix_nanos(request.start))?;
-        let end = bound(request.end, datetime_to_unix_nanos(request.end))?;
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request.limit.map(NonZeroUsize::get);
         let client = request.client_id.unwrap_or(self.client_id);
         self.response(request.request_id, move |http| async move {
@@ -567,8 +557,7 @@ impl DataClient for GrvtDataClient {
         let bar_type = request.single_bar_type()?;
         crate::rest::bar_interval(bar_type)?;
         let spec = self.spec(bar_type.instrument_id())?;
-        let start = bound(request.start, datetime_to_unix_nanos(request.start))?;
-        let end = bound(request.end, datetime_to_unix_nanos(request.end))?;
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request.limit.map(NonZeroUsize::get);
         let client = request.client_id.unwrap_or(self.client_id);
         self.response(request.request_id, move |http| async move {
@@ -595,20 +584,7 @@ impl DataClient for GrvtDataClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn listings() -> anyhow::Result<Vec<Listing>> {
-        let row: serde_json::Value = serde_json::from_str(
-            include_str!("../test_data/all-instruments.jsonl")
-                .lines()
-                .next()
-                .context("fixture")?,
-        )?;
-        let raw = row
-            .get("raw")
-            .and_then(serde_json::Value::as_str)
-            .context("raw")?;
-        crate::parse::instruments(raw.as_bytes(), UnixNanos::default())
-    }
+    use crate::fixtures::listings;
 
     #[test]
     fn refresh_adds_new_markets_and_hands_changes_and_delistings_to_the_feed() -> anyhow::Result<()>
@@ -659,12 +635,12 @@ mod tests {
         assert!(lookup(&specs, "BTC_USDT_Perp.GRVT".parse()?).is_ok());
         assert!(lookup(&specs, "BTC_USDT_Perp.OTHER".parse()?).is_err());
         let epoch = UnixNanos::default();
-        assert_eq!(bound::<&str>(None, None)?, None);
+        assert_eq!(bounds(None, None)?, (None, None));
         assert_eq!(
-            bound(Some("1970-01-01T00:00:00Z"), Some(epoch))?,
-            Some(epoch)
+            bounds(Some("1970-01-01T00:00:00Z".parse()?), None)?,
+            (Some(epoch), None)
         );
-        assert!(bound(Some("1969-12-31T23:59:59Z"), None).is_err());
+        assert!(bounds(None, Some("1969-12-31T23:59:59Z".parse()?)).is_err());
         Ok(())
     }
 }

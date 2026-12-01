@@ -4,6 +4,8 @@ mod common;
 pub mod config;
 pub mod data;
 pub mod factories;
+#[cfg(test)]
+mod fixtures;
 pub mod http;
 pub mod parse;
 pub mod rest;

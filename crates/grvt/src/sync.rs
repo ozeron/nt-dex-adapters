@@ -63,6 +63,10 @@ impl Selector {
         self.latest
     }
 
+    pub(crate) fn awaiting(&self) -> bool {
+        self.latest.is_none() || self.snapshots_left > 0
+    }
+
     pub(crate) fn step(&mut self, sequence: u64, prev: u64) -> Step {
         let Some(latest) = self.latest else {
             return Step::Skip;

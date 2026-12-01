@@ -665,33 +665,7 @@ impl Funding {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[derive(Deserialize)]
-    struct Capture {
-        ts_recv_ns: u64,
-        raw: String,
-    }
-
-    fn rows(text: &str) -> anyhow::Result<Vec<(UnixNanos, String)>> {
-        text.lines()
-            .map(|line| {
-                let row: Capture = serde_json::from_str(line)?;
-                Ok((UnixNanos::from(row.ts_recv_ns), row.raw))
-            })
-            .collect()
-    }
-
-    fn spec(name: &str) -> anyhow::Result<TickSpec> {
-        let (received, raw) = rows(include_str!("../test_data/all-instruments.jsonl"))?
-            .into_iter()
-            .next()
-            .context("missing instruments fixture")?;
-        instruments(raw.as_bytes(), received)?
-            .into_iter()
-            .find(|listing| listing.spec.id.symbol.as_str() == name)
-            .map(|listing| listing.spec)
-            .context("missing fixture instrument")
-    }
+    use crate::fixtures::{rows, spec};
 
     fn feed(raw: &str) -> anyhow::Result<(Stream, u64, u64, String)> {
         match frame(raw)? {

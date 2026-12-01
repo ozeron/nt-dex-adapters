@@ -9,6 +9,7 @@ publish.workspace = true
 anyhow = "1"
 async-trait = "0.1"
 futures-util = "0.3"
+jiff = "0.2"
 log = "0.4"
 nautilus-common.workspace = true
 nautilus-core.workspace = true

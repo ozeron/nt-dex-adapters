@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Context;
+use futures_util::{StreamExt, TryStreamExt};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::{BarType, FundingRateUpdate, TradeTick},
@@ -24,6 +25,7 @@ use crate::{
 
 const PAGE: usize = 1000;
 const DEFAULT_ROWS: usize = 500;
+const CONCURRENT_REQUESTS: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct GrvtHttpClient {
@@ -171,10 +173,15 @@ impl GrvtHttpClient {
         end: Option<UnixNanos>,
         limit: Option<usize>,
     ) -> anyhow::Result<Vec<TradeTick>> {
-        let mut data = Vec::new();
-        for &spec in specs {
-            data.extend(self.trades(spec, start, end, limit).await?);
-        }
+        let requests: Vec<_> = specs
+            .iter()
+            .map(|&spec| self.trades(spec, start, end, limit))
+            .collect();
+        let pages: Vec<Vec<TradeTick>> = futures_util::stream::iter(requests)
+            .buffered(CONCURRENT_REQUESTS)
+            .try_collect()
+            .await?;
+        let mut data: Vec<TradeTick> = pages.into_iter().flatten().collect();
         data.sort_by_key(|tick| (tick.ts_init, tick.instrument_id));
         Ok(data)
     }
@@ -230,12 +237,15 @@ impl GrvtHttpClient {
 pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
+    use nautilus_core::datetime::NANOSECONDS_IN_MINUTE;
+
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
 
     use super::*;
+    use crate::fixtures::synthetic as spec;
 
     pub(crate) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 
@@ -286,16 +296,6 @@ pub(crate) mod tests {
         Ok((base, seen))
     }
 
-    fn spec(symbol: &str) -> anyhow::Result<TickSpec> {
-        Ok(TickSpec {
-            id: crate::instrument_id(symbol)?,
-            tick: "0.1".parse().map_err(anyhow::Error::msg)?,
-            size: "0.000000001".parse().map_err(anyhow::Error::msg)?,
-            min_size: "0.001".parse().map_err(anyhow::Error::msg)?,
-            funding_minutes: Some(480),
-        })
-    }
-
     const T0: u64 = 1_796_032_800_000_000_000;
 
     fn candle(open: u64, close: u64) -> Value {
@@ -306,7 +306,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn bars_follow_cursors_past_the_open_candle_and_window_on_close() -> anyhow::Result<()> {
-        let minute = rest::MINUTE;
+        let minute = NANOSECONDS_IN_MINUTE;
         let (base, seen) = mock(move |_, body| {
             if body.get("cursor").is_none() {
                 json!({"result": [candle(T0 + 2 * minute, T0 + 2 * minute + 7)], "next": "c1"})
