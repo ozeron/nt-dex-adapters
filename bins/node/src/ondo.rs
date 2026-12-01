@@ -526,7 +526,7 @@ fn verify_recording(
 
 fn book_batches(venue: &str, rows: Vec<OrderBookDelta>) -> anyhow::Result<Vec<OrderBookDeltas>> {
     if venue == nt_dex_grvt::GRVT {
-        return Ok(crate::grvt::check_books(rows)?.0);
+        return crate::grvt::check_books(rows);
     }
     check_books(rows)
 }
