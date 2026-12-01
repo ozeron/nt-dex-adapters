@@ -1,13 +1,20 @@
 """Synthetic-frame tests for the GRVT capture selector rules and readiness verdict.
 
+The selector rules run the cases in `crates/grvt/test_data/selector-cases.jsonl`, which the adapter's
+`sync::Selector` runs too, so the two implementations cannot drift apart.
+
 Run with `python3 -I scripts/test_capture_grvt.py`. The capture module is loaded by path, so the
 test needs neither `websockets` nor the network.
 """
 
+import asyncio
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import sys
+import types
 import unittest
 
 sys.dont_write_bytecode = True
@@ -16,6 +23,8 @@ SPEC = importlib.util.spec_from_file_location(
     "capture_grvt", pathlib.Path(__file__).resolve().with_name("capture_grvt.py"))
 capture = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(capture)
+CASES = pathlib.Path(__file__).resolve().parent.parent / "crates/grvt/test_data/selector-cases.jsonl"
+STEPS = {capture.SNAPSHOT, capture.COMPLETE, capture.DELIVER, capture.SKIP, capture.GAP}
 
 
 class Clock:
@@ -46,30 +55,24 @@ def opened(symbols, clock):
 
 
 class SelectorRules(unittest.TestCase):
-    def test_matches_the_adapter_selector(self):
-        selector = capture.Selector()
-        self.assertEqual(selector.step(500, 400), capture.SKIP)
-        selector.requested(1)
-        self.assertFalse(selector.acknowledged(2, 1_000, 1))
-        self.assertTrue(selector.acknowledged(1, 1_000, 1))
-        self.assertFalse(selector.acknowledged(1, 2_000, 1))
-        self.assertEqual(selector.step(990, 980), capture.SKIP)
-        self.assertEqual(selector.step(1_100, 1_000), capture.GAP)
-        selector.requested(2)
-        selector.acknowledged(2, 1_000, 1)
-        self.assertEqual(selector.step(0, 0), capture.COMPLETE)
-        self.assertEqual(selector.step(0, 0), capture.GAP)
-        selector.requested(3)
-        selector.acknowledged(3, 1_000, 1)
-        selector.step(0, 0)
-        self.assertEqual(selector.step(1_100, 950), capture.DELIVER)
-        self.assertEqual(selector.step(1_200, 1_100), capture.DELIVER)
-        self.assertEqual(selector.step(1_150, 1_100), capture.SKIP)
-        self.assertEqual(selector.step(1_400, 1_300), capture.GAP)
-        selector.requested(4)
-        selector.acknowledged(4, 2_000, 1)
-        selector.step(0, 0)
-        self.assertEqual(selector.step(2_100, 2_050), capture.GAP)
+    def test_shared_cases_match_the_adapter_selector(self):
+        lines = CASES.read_text().splitlines()
+        self.assertTrue(lines)
+        for line in lines:
+            case = json.loads(line)
+            selector = capture.Selector()
+            for index, op in enumerate(case["ops"]):
+                where = f"{case['case']}: op {index} {op}"
+                match op:
+                    case ["requested", request]:
+                        selector.requested(request)
+                    case ["acknowledged", request, latest, snapshots, expected]:
+                        self.assertEqual(selector.acknowledged(request, latest, snapshots), expected, where)
+                    case ["step", sequence, prev, expected]:
+                        self.assertIn(expected, STEPS, where)
+                        self.assertEqual(selector.step(sequence, prev), expected, where)
+                    case _:
+                        self.fail(f"unknown op: {where}")
 
     def test_zero_declared_snapshots_accepts_the_first_delta(self):
         clock = Clock()
@@ -153,6 +156,100 @@ class Verdict(unittest.TestCase):
         tracker.receive(feed(*key, 0, 0))
         with self.assertRaises(ValueError):
             tracker.receive(feed(*key, 0, 0))
+
+
+class FakeSocket:
+    """Answers each subscribe with one declared snapshot per selector, then stays quiet."""
+
+    def __init__(self):
+        self.frames = asyncio.Queue()
+
+    async def send(self, message):
+        request = json.loads(message)
+        stream, subs = request["params"]["stream"], request["params"]["selectors"]
+        await self.frames.put(reply(request["id"], stream, subs, [10] * len(subs), [1] * len(subs)))
+        for sub in subs:
+            await self.frames.put(feed(stream, sub, 0, 0))
+
+    async def recv(self):
+        return await self.frames.get()
+
+
+@contextlib.contextmanager
+def fake_websockets():
+    @contextlib.asynccontextmanager
+    async def connect(*_args, **_kwargs):
+        yield FakeSocket()
+
+    modules = {name: types.ModuleType(name) for name in
+               ("websockets", "websockets.asyncio", "websockets.asyncio.client", "websockets.exceptions")}
+    modules["websockets.asyncio.client"].connect = connect
+    modules["websockets.exceptions"].WebSocketException = type("WebSocketException", (Exception,), {})
+    saved = {name: sys.modules.get(name) for name in modules}
+    sys.modules.update(modules)
+    try:
+        yield
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+class Run(unittest.TestCase):
+    def setUp(self):
+        self.saved = capture.rest, capture.RETRY_SECONDS
+        capture.RETRY_SECONDS = 0
+
+    def tearDown(self):
+        capture.rest, capture.RETRY_SECONDS = self.saved
+
+    def capture(self, seconds, stopped=lambda: None, cancel_after=None):
+        archive = io.StringIO()
+        args = types.SimpleNamespace(symbol=["BTC_USDT_Perp"], seconds=seconds)
+
+        async def main():
+            task = asyncio.create_task(capture.run(args, archive, stopped))
+            if cancel_after is not None:
+                await asyncio.sleep(cancel_after)
+                task.cancel()
+            return await task
+
+        with fake_websockets():
+            try:
+                reason = asyncio.run(main())
+            except asyncio.CancelledError:
+                reason = None
+        return reason, [json.loads(line) for line in archive.getvalue().splitlines()]
+
+    def test_a_failed_rest_request_is_retried_and_the_run_completes(self):
+        calls = []
+
+        def rest(path, body):
+            calls.append(path)
+            if len(calls) == 1:
+                raise OSError("transient")
+            return '{"result":[]}'
+        capture.rest = rest
+        reason, rows = self.capture(1)
+        self.assertEqual(reason, "deadline")
+        self.assertEqual(calls, ["all_instruments", "all_instruments"])
+        kinds = [(row["kind"], row["source"], row["connection"]) for row in rows[:4]]
+        self.assertEqual(kinds, [("meta", "session_start", None), ("meta", "interruption", None),
+                                 ("rest", capture.REST_URL + "all_instruments", None),
+                                 ("meta", "ws_open", 1)])
+        self.assertEqual(sum(row["kind"] == "rest" for row in rows), 1)
+        self.assertTrue(all(row["connection"] == 1 for row in rows if row.get("sent")))
+        end = json.loads(rows[-1]["raw"])
+        self.assertEqual((rows[-1]["source"], end["reason"], end["interruptions"]), ("session_end", "deadline", 1))
+
+    def test_a_stop_names_the_signal_in_session_end(self):
+        capture.rest = lambda path, body: '{"result":[]}'
+        reason, rows = self.capture(60, stopped=lambda: "SIGTERM", cancel_after=0.2)
+        self.assertIsNone(reason)
+        end = json.loads(rows[-1]["raw"])
+        self.assertEqual((rows[-1]["source"], end["reason"]), ("session_end", "SIGTERM"))
 
 
 if __name__ == "__main__":

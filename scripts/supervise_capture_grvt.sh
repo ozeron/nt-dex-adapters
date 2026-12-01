@@ -1,8 +1,9 @@
 #!/bin/sh
 # Keep a GRVT raw capture running until the window ends, one archive per run.
 # Usage: scripts/supervise_capture_grvt.sh [SECONDS] SYMBOL...
-# A crash, kill, REST failure or an incomplete run (exit 3) restarts into a
-# new archive after 5 seconds. The deadline (exit 0) or an operator stop ends the loop.
+# A crash, kill or an incomplete run (exit 3) restarts into a new archive after
+# 5 seconds; the capture retries a failed REST request itself. The deadline (exit 0)
+# or an operator stop ends the loop.
 # SIGTERM, SIGINT or SIGHUP to the supervisor is forwarded to the running capture, which
 # closes its archive; the supervisor waits for it and exits 128 + the signal number.
 # Otherwise the supervisor exits with the last run's code. GRVT_CAPTURE_DIR (default
