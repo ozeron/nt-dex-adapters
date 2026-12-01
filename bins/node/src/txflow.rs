@@ -11,7 +11,9 @@
 //!   requires distinct stamps and checks every delivery against the next catalog row in that
 //!   merged order, not per market and type.
 //! - `reconcile-txflow` compares recorded trades per complete minute with the venue's trade count
-//!   `n` and base volume `v` for the same minutes.
+//!   `n` and base volume `v` for the same minutes. The venue's candles have omitted single fills
+//!   that its own REST trade list includes, so a differing minute still covered by that list
+//!   (the latest 300 trades) passes only if the list matches the recording exactly.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -637,29 +639,78 @@ pub(crate) async fn reconcile(dir: &str) -> anyhow::Result<()> {
                 differing.push((minute, mine, theirs));
             }
         }
-        all_match &= differing.is_empty();
-        println!(
-            "  {id}: {} complete minutes, recorded {ours_n} trades / {ours_v} base, venue {venue_n} trades / {venue_v} base, {} minutes differ",
-            full.end.saturating_sub(full.start),
-            differing.len()
+        let tape = if differing.is_empty() {
+            Vec::new()
+        } else {
+            http.recent_trades(*spec).await?
+        };
+        let checked: Vec<_> = differing
+            .iter()
+            .map(|&(minute, mine, theirs)| (minute, mine, theirs, tape_agrees(&tape, minute, mine)))
+            .collect();
+        let totals = format!(
+            "{} complete minutes, recorded {ours_n} trades / {ours_v} base, venue {venue_n} trades / {venue_v} base",
+            full.end.saturating_sub(full.start)
         );
-        for (minute, mine, theirs) in differing.iter().take(10) {
-            println!(
-                "    minute {}: recorded {} / {}, venue {} / {}",
-                nautilus_core::UnixNanos::from(minute.saturating_mul(MINUTE_NS)).to_rfc3339(),
-                mine.0,
-                mine.1,
-                theirs.0,
-                theirs.1
-            );
-        }
+        all_match &= report_minutes(id, &totals, &checked);
     }
     anyhow::ensure!(
         all_match,
         "TxFlow trade reconciliation failed or had insufficient coverage"
     );
-    println!("trade counts and volumes match the venue candles");
+    println!(
+        "trade counts and volumes match the venue candles or, where a candle differs, its trade list"
+    );
     Ok(())
+}
+
+type Checked = (u64, (u64, Decimal), (u64, Decimal), Option<bool>);
+
+#[expect(clippy::print_stdout, reason = "command-line report")]
+fn report_minutes(id: InstrumentId, totals: &str, checked: &[Checked]) -> bool {
+    let unexplained = checked
+        .iter()
+        .filter(|(.., tape)| *tape != Some(true))
+        .count();
+    println!(
+        "  {id}: {totals}, {} minutes differ from the candles, {unexplained} not explained by the venue trade list",
+        checked.len()
+    );
+    for (minute, mine, theirs, tape) in checked.iter().take(10) {
+        let note = match tape {
+            Some(true) => "the venue trade list agrees with the recording",
+            Some(false) => "the venue trade list disagrees too",
+            None => "the venue trade list no longer covers this minute",
+        };
+        println!(
+            "    minute {}: recorded {} / {}, candle {} / {}; {note}",
+            nautilus_core::UnixNanos::from(minute.saturating_mul(MINUTE_NS)).to_rfc3339(),
+            mine.0,
+            mine.1,
+            theirs.0,
+            theirs.1
+        );
+    }
+    unexplained == 0
+}
+
+fn tape_agrees(tape: &[TradeTick], minute: u64, recorded: (u64, Decimal)) -> Option<bool> {
+    let start = minute.checked_mul(MINUTE_NS)?;
+    let end = start.checked_add(MINUTE_NS)?;
+    let oldest = tape.iter().map(|trade| trade.ts_event.as_u64()).min()?;
+    if oldest >= start {
+        return None;
+    }
+    let mut count = 0_u64;
+    let mut volume = Decimal::ZERO;
+    for trade in tape {
+        let ts = trade.ts_event.as_u64();
+        if (start..end).contains(&ts) {
+            count = count.saturating_add(1);
+            volume = volume.checked_add(trade.size.as_decimal())?;
+        }
+    }
+    Some((count, volume) == recorded)
 }
 
 #[cfg(test)]
@@ -785,6 +836,40 @@ mod tests {
         let (_, checks) = check_books(vec![clear, ask, bid])?;
         assert_eq!(checks.get(&id).map(|check| check.crossed), Some(1));
         assert!(uncrossed(&checks).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_candle_mismatch_passes_only_where_the_trade_list_covers_and_agrees() -> anyhow::Result<()>
+    {
+        let id = instrument_id("BTC-USDC")?;
+        let fill = |ts: u64, size: &str| {
+            TradeTick::new(
+                id,
+                Price::from("60000.0"),
+                Quantity::from(size),
+                nautilus_model::enums::AggressorSide::Buy,
+                nautilus_model::identifiers::TradeId::new(ts.to_string()),
+                ts.into(),
+                ts.into(),
+            )
+        };
+        let tape = [
+            fill(MINUTE_NS - 1, "0.5000"),
+            fill(MINUTE_NS + 10, "0.3239"),
+            fill(MINUTE_NS + 20, "0.0001"),
+        ];
+        let agreed = (2, Decimal::from_str_exact("0.3240")?);
+        assert_eq!(tape_agrees(&tape, 1, agreed), Some(true));
+        assert_eq!(
+            tape_agrees(&tape, 1, (1, Decimal::from_str_exact("0.0001")?)),
+            Some(false)
+        );
+        assert_eq!(
+            tape_agrees(&tape, 0, (1, Decimal::from_str_exact("0.5")?)),
+            None
+        );
+        assert_eq!(tape_agrees(&[], 1, agreed), None);
         Ok(())
     }
 
