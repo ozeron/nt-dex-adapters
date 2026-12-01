@@ -1,5 +1,9 @@
 //! Public `TxFlow` node stream on `/ws`. The node never acknowledges a subscription, so health
-//! comes from JSON ping/PONG and from each book's own frames. `l2BookDepth` sequences increase per
+//! comes from JSON ping/PONG and from each book's own frames. Any frame that arrives while a PONG
+//! is awaited extends its deadline: when the node falls behind, its PONG queues behind the
+//! backlog, and a connection still delivering late frames is kept rather than dropped with its
+//! buffered data. Book frames three seconds behind venue time log a warning until they catch up.
+//! `l2BookDepth` sequences increase per
 //! instrument within one connection only; a delta whose `prevSeq` is not the last published `seq`
 //! marks the book unsynced, drops further deltas, and resubscribes, which makes the node send a
 //! fresh snapshot at once. A book silent for `stale_book_secs` is resubscribed the same way.
@@ -57,6 +61,8 @@ use crate::{
 };
 
 const RECENT_TRADES: usize = 65_536;
+const LAG_WARN_MS: u64 = 3_000;
+const LAG_CLEAR_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Channel {
@@ -179,6 +185,7 @@ struct Session {
     books: HashMap<u64, BookState>,
     resync: BTreeSet<u64>,
     awaiting_pong: bool,
+    lagging: bool,
 }
 
 impl Session {
@@ -187,6 +194,7 @@ impl Session {
             books: HashMap::new(),
             resync: BTreeSet::new(),
             awaiting_pong: false,
+            lagging: false,
         }
     }
 }
@@ -439,6 +447,9 @@ impl Stream {
                     }
                     incoming = ws.next() => {
                         let message = incoming.context("TxFlow stream closed")??;
+                        if session.awaiting_pong {
+                            deadline.as_mut().reset(Instant::now().checked_add(pong_timeout).context("invalid PONG deadline")?);
+                        }
                         match message {
                             Message::Text(text) => {
                                 for data in self.frame(&text, &demand, &mut session, trades)? {
@@ -510,6 +521,14 @@ impl Stream {
     ) -> anyhow::Result<Vec<Data>> {
         let depth: WireDepth = serde_json::from_str(data)?;
         let spec = self.spec(depth.id)?;
+        let lag_ms = (received.as_u64() / 1_000_000).saturating_sub(depth.time);
+        if !session.lagging && lag_ms >= LAG_WARN_MS {
+            session.lagging = true;
+            log::warn!("TxFlow node frames are arriving {lag_ms} ms behind venue time");
+        } else if session.lagging && lag_ms < LAG_CLEAR_MS {
+            session.lagging = false;
+            log::info!("TxFlow node frames caught up with venue time");
+        }
         let Some(book) = session.books.get_mut(&depth.id) else {
             return Ok(Vec::new());
         };
@@ -1163,6 +1182,42 @@ mod tests {
         drop(events);
         timeout(Duration::from_secs(3), task).await??;
         server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_frames_keep_a_connection_whose_pong_is_queued() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            let mut ws = accept_async(tcp).await?;
+            for seq in 0..20_u64 {
+                ws.send(depth("snapshot", 10 + seq, None, "60000.0"))
+                    .await?;
+                while let Ok(Some(Ok(_))) = timeout(Duration::from_millis(200), ws.next()).await {}
+            }
+            let kept = timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err();
+            let reconnected = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .is_ok();
+            anyhow::Ok((kept, reconnected))
+        });
+        let (tx, _events) = mpsc::unbounded_channel();
+        let (stream, cancel) = stream(url, tx)?;
+        let id = btc()?.id;
+        let (_demand, rx) = watch::channel(want([(Channel::Depth, id)]));
+        let task = tokio::spawn(stream.connect_and_run(rx).await?);
+        let (kept, reconnected) = timeout(Duration::from_secs(15), server).await???;
+        assert!(
+            kept,
+            "a connection delivering frames was dropped for a queued PONG"
+        );
+        assert!(reconnected, "a silent connection was not replaced");
+        cancel.cancel();
+        task.await?;
         Ok(())
     }
 
