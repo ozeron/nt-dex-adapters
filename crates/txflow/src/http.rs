@@ -27,6 +27,7 @@ const API_VERSION: &str = "2026-08-16";
 const INFO_KEY: &str = "txflow-info";
 const INFO_PER_SECOND: NonZeroU32 = NonZeroU32::new(40).expect("non-zero");
 const RATE_LIMIT_RETRIES: u32 = 3;
+pub(crate) const REST_TRADES: usize = 300;
 
 #[derive(Clone, Debug)]
 pub struct TxflowHttpClient {

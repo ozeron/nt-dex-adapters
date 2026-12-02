@@ -3,8 +3,9 @@
 //! 200 levels per side by the venue, so book deltas accept no depth or 200 only.
 //! `request_instrument` serves one instrument per request, because a Nautilus
 //! `InstrumentResponse` carries one; use `request_instruments` for several.
-//! `request_trades` returns at most the latest 300 REST trades, whose IDs differ from the node
-//! stream's, stamped with `ts_init` at the fill time. `request_bars` reads LAST EXTERNAL candles
+//! `request_trades` reads the latest 300 REST trades, whose IDs differ from the node stream's,
+//! stamped with `ts_init` at the fill time. It fails rather than return partial history: when all
+//! 300 rows are newer than the requested start, or when a request without a start asks for more. `request_bars` reads LAST EXTERNAL candles
 //! and matches the bounds against each bar's close; without a start it reads `limit` bars
 //! (default 1,000) back from the end, and the interval still forming is left out. With a start,
 //! a limit keeps the earliest rows. `subscribe_book_depth` accepts only a depth of ten.
@@ -41,7 +42,7 @@ use nautilus_core::{
     UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{BarType, DEPTH10_LEN},
+    data::{BarType, DEPTH10_LEN, TradeTick},
     enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -53,7 +54,7 @@ use crate::{
     book::WINDOW,
     common::{Stamps, venue},
     config::TxflowDataClientConfig,
-    http::TxflowHttpClient,
+    http::{REST_TRADES, TxflowHttpClient},
     parse::{TickSpec, candle_interval, interval_open},
     poll::{BarSub, Poller, Polls, now_ms},
     websocket::{Channel, Demand, Stream},
@@ -237,6 +238,27 @@ fn ordered(start: Option<UnixNanos>, end: Option<UnixNanos>) -> anyhow::Result<(
     if let (Some(start), Some(end)) = (start, end) {
         anyhow::ensure!(start <= end, "TxFlow request ends before it starts");
     }
+    Ok(())
+}
+
+fn reaches_back(
+    page: &[TradeTick],
+    start: Option<UnixNanos>,
+    limit: Option<usize>,
+) -> anyhow::Result<()> {
+    let Some(oldest) = page.first() else {
+        return Ok(());
+    };
+    let short = match start {
+        Some(start) => oldest.ts_event >= start,
+        None => limit.is_some_and(|limit| limit > page.len()),
+    };
+    anyhow::ensure!(
+        page.len() < REST_TRADES || !short,
+        "TxFlow REST holds only the latest {REST_TRADES} trades for {}, back to {}; the request needs older fills",
+        oldest.instrument_id,
+        oldest.ts_event.to_rfc3339()
+    );
     Ok(())
 }
 
@@ -532,9 +554,9 @@ impl DataClient for TxflowDataClient {
         ordered(start, end)?;
         let limit = request.limit.map(NonZeroUsize::get);
         self.response(request.request_id, move |http| async move {
-            let trades = http
-                .recent_trades(spec)
-                .await?
+            let page = http.recent_trades(spec).await?;
+            reaches_back(&page, start, limit)?;
+            let trades = page
                 .into_iter()
                 .filter(|t| {
                     start.is_none_or(|s| t.ts_event >= s) && end.is_none_or(|e| t.ts_event <= e)
@@ -679,6 +701,11 @@ impl DataClient for TxflowDataClient {
 mod tests {
     use super::*;
     use nautilus_common::live::runner::replace_data_event_sender;
+    use nautilus_model::{
+        enums::AggressorSide,
+        identifiers::TradeId,
+        types::{Price, Quantity},
+    };
 
     #[test]
     fn a_delta_depth_other_than_the_venue_window_is_refused() -> anyhow::Result<()> {
@@ -722,5 +749,29 @@ mod tests {
         assert_eq!(keep(vec![1, 2], None, true), [1, 2]);
         assert!(ordered(Some(2.into()), Some(1.into())).is_err());
         ordered(Some(1.into()), None)
+    }
+
+    #[test]
+    fn trade_history_older_than_the_rest_window_is_refused() -> anyhow::Result<()> {
+        let tick = |ms: u64| -> anyhow::Result<TradeTick> {
+            Ok(TradeTick::new(
+                crate::instrument_id("BTC-USDC")?,
+                Price::from("60000.0"),
+                Quantity::from("0.001"),
+                AggressorSide::Buy,
+                TradeId::new(ms.to_string()),
+                UnixNanos::from(ms.saturating_mul(1_000_000)),
+                UnixNanos::from(ms.saturating_mul(1_000_000)),
+            ))
+        };
+        let full = (100..400).map(tick).collect::<anyhow::Result<Vec<_>>>()?;
+        let at = |ms: u64| Some(UnixNanos::from(ms.saturating_mul(1_000_000)));
+        assert!(reaches_back(&full, at(50), None).is_err());
+        assert!(reaches_back(&full, at(100), None).is_err());
+        reaches_back(&full, at(101), None)?;
+        assert!(reaches_back(&full, None, Some(301)).is_err());
+        reaches_back(&full, None, Some(300))?;
+        reaches_back(&full, None, None)?;
+        reaches_back(full.get(..10).unwrap_or_default(), at(50), Some(1_000))
     }
 }
