@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+autotests = false
 
 [features]
 # Catalog encoding for `RisexOpenInterest`; the node enables it, the adapter stays light.
@@ -36,3 +37,7 @@ flate2 = "1"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/all.rs"
