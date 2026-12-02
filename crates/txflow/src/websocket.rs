@@ -19,8 +19,8 @@
 //! de-duplicated by venue `tid` (last 65,536). As in `NautilusTrader`'s own clients, trades the
 //! node sent while disconnected are not read back: after a reconnect trades resume live, and
 //! `reconcile-txflow` fails any minute that lost fills. A payload that does not fit
-//! its instrument is dropped with a warning naming the channel, market and error; its raw frame
-//! is logged only with `debug_frames`. Transport failures, heartbeat loss and venue errors
+//! its instrument is dropped with a warning naming the channel, market and error, and counted in
+//! the config's `quarantined`; its raw frame is logged only with `debug_frames`. Transport failures, heartbeat loss and venue errors
 //! reconnect.
 
 use std::{
@@ -435,6 +435,7 @@ impl Stream {
             _ => Ok(Vec::new()),
         };
         result.or_else(|error| {
+            self.config.quarantined.add();
             log::warn!("{}", quarantined(channel, data.get(), &error));
             if self.config.debug_frames {
                 log::debug!("TxFlow quarantined raw: {text}");
@@ -550,6 +551,7 @@ impl Stream {
             let row: WireTrade = match serde_json::from_str(raw.get()) {
                 Ok(row) => row,
                 Err(error) => {
+                    self.config.quarantined.add();
                     log::warn!("TxFlow trade quarantined: {error}");
                     continue;
                 }
@@ -571,6 +573,7 @@ impl Stream {
             let tick = match row.tick(spec, received) {
                 Ok(tick) => tick,
                 Err(error) => {
+                    self.config.quarantined.add();
                     log::warn!(
                         "TxFlow trade {} for {} quarantined: {error:#}",
                         row.tid,
@@ -606,6 +609,7 @@ impl Stream {
             let entry: WireCtx = match serde_json::from_str(raw.get()) {
                 Ok(entry) => entry,
                 Err(error) => {
+                    self.config.quarantined.add();
                     log::warn!("Invalid TxFlow market context: {error}");
                     continue;
                 }
@@ -620,7 +624,10 @@ impl Stream {
             let mut push = |update: anyhow::Result<Option<Data>>| match update {
                 Ok(Some(data)) => out.push(data),
                 Ok(None) => {}
-                Err(error) => log::warn!("TxFlow context for {id} quarantined: {error:#}"),
+                Err(error) => {
+                    self.config.quarantined.add();
+                    log::warn!("TxFlow context for {id} quarantined: {error:#}");
+                }
             };
             if demand.contains_key(&(Channel::Mark, id)) {
                 push(entry.ctx.mark(id, received).map(|v| v.map(Data::MarkPrice)));
@@ -751,6 +758,7 @@ mod tests {
             rows.as_slice(),
             [Data::IndexPrice(_), Data::FundingRate(_)]
         ));
+        assert_eq!(stream.config.quarantined.count(), 2);
         Ok(())
     }
 
@@ -1090,6 +1098,7 @@ mod tests {
         });
         let (tx, mut events) = mpsc::unbounded_channel();
         let (stream, cancel) = stream(url, tx)?;
+        let quarantined = stream.config.quarantined.clone();
         let id = btc()?.id;
         let (_demand, rx) = watch::channel(want([(Channel::Trades, id)]));
         let task = tokio::spawn(stream.connect_and_run(rx).await?);
@@ -1101,6 +1110,7 @@ mod tests {
             };
             assert_eq!(tick.trade_id.as_str(), expected);
         }
+        assert_eq!(quarantined.count(), 2);
         cancel.cancel();
         task.await?;
         server.abort();

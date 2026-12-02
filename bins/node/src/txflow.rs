@@ -4,6 +4,7 @@
 //! - `record-txflow` subscribes trades, quotes, L2 deltas, mark, index and funding per market.
 //! - `record-txflow` then requires a book snapshot for every requested market and, for every
 //!   market and feed the actor received, at least as many rows in the catalog as it received.
+//!   It fails if the client quarantined any venue message, since that row is missing.
 //! - `replay-txflow` rebuilds each book from the catalog and fails on any crossed state it can
 //!   verify. Sequence discontinuities (a delta batch whose sequence is not the previous plus one;
 //!   snapshots restart the count) are reported apart, because an empty wire delta leaves no row.
@@ -259,6 +260,7 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
         },
         ..Default::default()
     };
+    let quarantined = config.quarantined.clone();
     let mut node = LiveNode::builder(TraderId::from("TXFLOW-RECORDER-001"), Environment::Live)?
         .with_logging(logging)
         .with_delay_post_stop_secs(2)
@@ -286,6 +288,7 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
     }
     node.dispose();
     result?;
+    nothing_quarantined(quarantined.count())?;
     anyhow::ensure!(
         crate::record::staged_files(Path::new(&staging))?.is_empty(),
         "unpromoted TxFlow files"
@@ -298,6 +301,14 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
     log::info!(
         "TxFlow recorder delivered {} events",
         delivered.load(Ordering::Relaxed)
+    );
+    Ok(())
+}
+
+fn nothing_quarantined(count: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        count == 0,
+        "TxFlow quarantined {count} venue messages, so the recording is incomplete; see the warnings"
     );
     Ok(())
 }
@@ -670,6 +681,12 @@ mod tests {
         enums::OrderSide,
         types::{Price, Quantity},
     };
+
+    #[test]
+    fn a_recording_that_quarantined_a_message_fails() {
+        assert!(nothing_quarantined(1).is_err());
+        assert!(nothing_quarantined(0).is_ok());
+    }
 
     #[test]
     fn mark_only_market_uses_full_receipt_minutes() -> anyhow::Result<()> {

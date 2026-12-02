@@ -10,4 +10,4 @@ pub mod parse;
 mod poll;
 mod websocket;
 
-pub use common::{TXFLOW, instrument_id};
+pub use common::{Quarantined, TXFLOW, instrument_id};

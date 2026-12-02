@@ -2,7 +2,9 @@
 //! `Stamps` gives every published item a strictly increasing `ts_init`, at or after its receive
 //! time, shared by the stream and the REST poller. One frame can yield several items with the
 //! same receive time, and a catalog replay orders by `ts_init` alone, so without this a replay
-//! could reorder items that were published in one order.
+//! could reorder items that were published in one order. `Quarantined` counts the venue messages
+//! the stream dropped because they did not decode or fit their instrument; it is shared by every
+//! clone of one config, so a recorder can fail a run that dropped any.
 
 use std::sync::{
     Arc,
@@ -19,6 +21,20 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 pub const TXFLOW: &str = "TXFLOW";
+
+#[derive(Clone, Debug, Default)]
+pub struct Quarantined(Arc<AtomicU64>);
+
+impl Quarantined {
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn add(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 pub(crate) fn venue() -> Venue {
     Venue::new(TXFLOW)
