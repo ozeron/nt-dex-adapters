@@ -3,8 +3,8 @@
 //! (`[start_ms, end_ms)`) used to reconcile recorded trade counts. Candle reads are split into
 //! windows of at most 3,000 intervals. Cloudflare in front of the API rejects requests without a
 //! User-Agent, so one is always sent. The venue allows 50 `/info` requests per second per IP;
-//! every clone of one client shares a 40 per second quota, so a reconnect that recovers trades
-//! for many markets queues instead of bursting. A 429 is retried after its `Retry-After`, or
+//! every clone of one client shares a 40 per second quota, so concurrent reads queue instead of
+//! bursting. A 429 is retried after its `Retry-After`, or
 //! after an exponential backoff when that is shorter, up to three times.
 
 use std::{collections::HashMap, num::NonZeroU32, time::Duration};
@@ -111,10 +111,7 @@ impl TxflowHttpClient {
         parse::statuses(&body)
     }
 
-    pub(crate) async fn recent_trades_raw(
-        &self,
-        index: u64,
-    ) -> anyhow::Result<(Vec<u8>, UnixNanos)> {
+    async fn recent_trades_raw(&self, index: u64) -> anyhow::Result<(Vec<u8>, UnixNanos)> {
         self.post(&json!({"type": "trades", "coin": index.to_string()}))
             .await
     }

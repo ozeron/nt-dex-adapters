@@ -14,11 +14,11 @@
 //! subscription feeds book deltas and top-ten depth. Demand arrives as one map from each
 //! subscription to the generation it was added in, so a join is never read apart from the demand
 //! it belongs to. A deltas consumer joining a live book resubscribes it and gets no delta before
-//! the next snapshot; a depth consumer gets the next top ten. A trade subscription with a new
-//! generation starts afresh and drops any fills or REST reads held for the previous one. Mark,
-//! index and funding share one `allAssetCtxs` subscription (every market, about every three
-//! seconds). Trades are de-duplicated by venue `tid` (last 65,536) across reconnects, and trades
-//! sent during an outage are read back from REST (see `recovery`). A payload that does not fit
+//! the next snapshot; a depth consumer gets the next top ten. Mark, index and funding share one
+//! `allAssetCtxs` subscription (every market, about every three seconds). Trades are
+//! de-duplicated by venue `tid` (last 65,536). As in `NautilusTrader`'s own clients, trades the
+//! node sent while disconnected are not read back: after a reconnect trades resume live, and
+//! `reconcile-txflow` fails any minute that lost fills. A payload that does not fit
 //! its instrument is dropped with a warning naming the channel, market and error; its raw frame
 //! is logged only with `debug_frames`. Transport failures, heartbeat loss and venue errors
 //! reconnect.
@@ -42,7 +42,6 @@ use serde_json::{json, value::RawValue};
 use tokio::{
     net::TcpStream,
     sync::watch,
-    task::JoinSet,
     time::{Instant, interval, sleep, timeout},
 };
 use tokio_tungstenite::{
@@ -55,9 +54,7 @@ use crate::{
     book::Ladder,
     common::Stamps,
     config::TxflowDataClientConfig,
-    http::TxflowHttpClient,
     parse::{TickSpec, WireBbo, WireCtx, WireDepth, WireTrade},
-    recovery::{Held, Mark, RECOVERY_ATTEMPTS, TradeKey, backfill},
 };
 
 const RECENT_TRADES: usize = 65_536;
@@ -125,19 +122,7 @@ impl BookState {
 struct Carried {
     book_floors: HashMap<u64, u64>,
     recent: RecentTrades,
-    owners: HashMap<u64, u64>,
-    marks: HashMap<u64, Mark>,
-    recovering: HashMap<u64, Recovery>,
 }
-
-#[derive(Debug, Default)]
-struct Recovery {
-    due: Option<Instant>,
-    held: Vec<Held>,
-    attempts: u8,
-}
-
-type Fetched = (u64, u64, anyhow::Result<(Vec<u8>, UnixNanos)>);
 
 #[derive(Debug, Default)]
 pub(crate) struct RecentTrades {
@@ -172,12 +157,10 @@ struct Envelope<'a> {
 
 pub(crate) struct Stream {
     pub config: TxflowDataClientConfig,
-    pub http: TxflowHttpClient,
     pub specs: HashMap<u64, TickSpec>,
     pub sender: EventSender<DataEvent>,
     pub cancel: CancellationToken,
     pub connected: Arc<AtomicBool>,
-    pub recovery_delay: Duration,
     pub stamps: Stamps,
 }
 
@@ -244,7 +227,7 @@ impl Stream {
         Ok(async move {
             let mut socket = Some(first);
             let mut backoff = 1u64;
-            let mut trades = Carried::default();
+            let mut carried = Carried::default();
             while !self.sender.is_closed() {
                 let started = Instant::now();
                 let run = async {
@@ -253,7 +236,7 @@ impl Stream {
                         None => self.open().await?,
                     };
                     self.connected.store(true, Ordering::Release);
-                    self.serve(connection, &mut rx, &mut trades).await
+                    self.serve(connection, &mut rx, &mut carried).await
                 };
                 tokio::select! {
                     () = self.cancel.cancelled() => break,
@@ -285,39 +268,12 @@ impl Stream {
         Ok(())
     }
 
-    fn own_trades(&self, demand: &Demand, trades: &mut Carried) -> HashSet<u64> {
-        let owners: HashMap<u64, u64> = demand
-            .iter()
-            .filter(|((channel, _), _)| *channel == Channel::Trades)
-            .filter_map(|(&(_, id), &generation)| Some((self.index(id)?, generation)))
-            .collect();
-        let fresh: HashSet<u64> = owners
-            .iter()
-            .filter(|&(index, generation)| trades.owners.get(index) != Some(generation))
-            .map(|(&index, _)| index)
-            .collect();
-        trades
-            .marks
-            .retain(|index, _| owners.contains_key(index) && !fresh.contains(index));
-        trades
-            .recovering
-            .retain(|index, _| owners.contains_key(index) && !fresh.contains(index));
-        let now = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
-        for &index in &fresh {
-            trades.marks.insert(index, Mark::since(now));
-        }
-        trades.owners = owners;
-        fresh
-    }
-
     async fn apply_demand(
         &self,
         ws: &mut Socket,
         subscribed: &BTreeSet<Wire>,
         wanted: &BTreeSet<Wire>,
         session: &mut Session,
-        fresh: &HashSet<u64>,
-        trades: &mut Carried,
     ) -> anyhow::Result<()> {
         for &wire in subscribed.difference(wanted) {
             self.send(ws, wire.frame("unsubscribe")).await?;
@@ -327,15 +283,8 @@ impl Stream {
         }
         for &wire in wanted.difference(subscribed) {
             self.send(ws, wire.frame("subscribe")).await?;
-            match wire {
-                Wire::Depth(index) => {
-                    session.books.insert(index, BookState::new());
-                }
-                Wire::Trades(index) if !fresh.contains(&index) => {
-                    let recovery = trades.recovering.entry(index).or_default();
-                    recovery.due = Instant::now().checked_add(self.recovery_delay);
-                }
-                Wire::Trades(_) | Wire::Bbo(_) | Wire::AllCtxs => {}
+            if let Wire::Depth(index) = wire {
+                session.books.insert(index, BookState::new());
             }
         }
         Ok(())
@@ -375,13 +324,12 @@ impl Stream {
         &self,
         mut ws: Socket,
         rx: &mut watch::Receiver<Demand>,
-        trades: &mut Carried,
+        carried: &mut Carried,
     ) -> anyhow::Result<()> {
         let stale = Duration::from_secs(self.config.stale_book_secs);
         let pong_timeout = Duration::from_secs(self.config.pong_timeout_secs);
         let mut subscribed = BTreeSet::new();
         let mut session = Session::new();
-        let mut recoveries = JoinSet::<Fetched>::new();
         let mut health = interval(Duration::from_secs(1));
         let mut ping = interval(Duration::from_secs(self.config.heartbeat_secs));
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -391,8 +339,7 @@ impl Stream {
         loop {
             let demand = rx.borrow_and_update().clone();
             let wanted = self.wires(&demand);
-            let fresh = self.own_trades(&demand, trades);
-            self.apply_demand(&mut ws, &subscribed, &wanted, &mut session, &fresh, trades)
+            self.apply_demand(&mut ws, &subscribed, &wanted, &mut session)
                 .await?;
             self.share_books(&before, &demand, &subscribed, &mut session);
             subscribed = wanted;
@@ -411,23 +358,8 @@ impl Stream {
                         }
                         break;
                     }
-                    Some(joined) = recoveries.join_next(), if !recoveries.is_empty() => {
-                        let (index, generation, fetched) = joined.context("TxFlow trade recovery task failed")?;
-                        for data in self.recovered(index, generation, fetched, trades) {
-                            if self.sender.send(DataEvent::Data(self.stamps.data(data))).is_err() { return Ok(()); }
-                        }
-                    }
                     _ = health.tick() => {
                         if self.sender.is_closed() { return Ok(()); }
-                        for (&index, recovery) in &mut trades.recovering {
-                            if let Some(&generation) = trades.owners.get(&index)
-                                && recovery.due.is_some_and(|due| due <= Instant::now())
-                            {
-                                recovery.due = None;
-                                let http = self.http.clone();
-                                recoveries.spawn(async move { (index, generation, http.recent_trades_raw(index).await) });
-                            }
-                        }
                         for (&index, book) in &mut session.books {
                             if book.last_frame.elapsed() >= stale {
                                 log::warn!("TxFlow book {index} silent for {}s; resubscribing", stale.as_secs());
@@ -452,7 +384,7 @@ impl Stream {
                         }
                         match message {
                             Message::Text(text) => {
-                                for data in self.frame(&text, &demand, &mut session, trades)? {
+                                for data in self.frame(&text, &demand, &mut session, carried)? {
                                     if self.sender.send(DataEvent::Data(self.stamps.data(data))).is_err() { return Ok(()); }
                                 }
                             }
@@ -478,7 +410,7 @@ impl Stream {
         text: &str,
         demand: &Demand,
         session: &mut Session,
-        trades: &mut Carried,
+        carried: &mut Carried,
     ) -> anyhow::Result<Vec<Data>> {
         let received = get_atomic_clock_realtime().get_time_ns();
         if self.config.debug_frames {
@@ -496,9 +428,9 @@ impl Stream {
             return Ok(Vec::new());
         };
         let result = match channel {
-            "l2BookDepth" => self.depth(data.get(), demand, session, trades, received),
+            "l2BookDepth" => self.depth(data.get(), demand, session, carried, received),
             "bbo" => self.bbo(data.get(), demand, received),
-            "trades" => self.trades(data.get(), demand, trades, received),
+            "trades" => self.trades(data.get(), demand, carried, received),
             "allAssetCtxs" => self.contexts(data.get(), demand, received),
             _ => Ok(Vec::new()),
         };
@@ -609,7 +541,7 @@ impl Stream {
         &self,
         data: &str,
         demand: &Demand,
-        trades: &mut Carried,
+        carried: &mut Carried,
         received: UnixNanos,
     ) -> anyhow::Result<Vec<Data>> {
         let rows: Vec<&RawValue> = serde_json::from_str(data)?;
@@ -636,10 +568,7 @@ impl Stream {
             if !demand.contains_key(&(Channel::Trades, spec.id)) {
                 continue;
             }
-            let tick = match row
-                .tick(spec, received)
-                .and_then(|tick| Ok((tick, TradeKey::of(&row)?)))
-            {
+            let tick = match row.tick(spec, received) {
                 Ok(tick) => tick,
                 Err(error) => {
                     log::warn!(
@@ -653,93 +582,11 @@ impl Stream {
                     continue;
                 }
             };
-            if !trades.recent.insert(row.tid) {
-                continue;
-            }
-            let (tick, key) = tick;
-            if trades
-                .marks
-                .get_mut(&spec.index)
-                .is_some_and(|mark| mark.take_recovered(&key))
-            {
-                continue;
-            }
-            if let Some(recovery) = trades.recovering.get_mut(&spec.index) {
-                recovery.held.push(Held { key, tick });
-            } else {
-                trades.marks.entry(spec.index).or_default().record(&key);
+            if carried.recent.insert(row.tid) {
                 out.push(Data::Trade(tick));
             }
         }
         Ok(out)
-    }
-
-    fn recovered(
-        &self,
-        index: u64,
-        generation: u64,
-        fetched: anyhow::Result<(Vec<u8>, UnixNanos)>,
-        trades: &mut Carried,
-    ) -> Vec<Data> {
-        if trades.owners.get(&index) != Some(&generation) {
-            return Vec::new();
-        }
-        let Carried {
-            marks, recovering, ..
-        } = trades;
-        let (Some(&spec), Some(mark), Some(recovery)) = (
-            self.specs.get(&index),
-            marks.get_mut(&index),
-            recovering.get_mut(&index),
-        ) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        match fetched
-            .and_then(|(body, received)| backfill(mark, &body, spec, &recovery.held, received))
-        {
-            Ok(found) => {
-                if let Some(since) = found.may_miss_after {
-                    log::warn!(
-                        "TxFlow REST holds only the latest trades for {}; fills after {since} ms may be missing",
-                        spec.id
-                    );
-                }
-                log::info!(
-                    "Recovered {} TxFlow trades for {} after reconnect",
-                    found.trades.len(),
-                    spec.id
-                );
-                out.extend(found.trades.into_iter().map(Data::Trade));
-            }
-            Err(error) => {
-                recovery.attempts = recovery.attempts.saturating_add(1);
-                if recovery.attempts < RECOVERY_ATTEMPTS {
-                    log::warn!(
-                        "TxFlow trade recovery for {} failed; retrying: {error:#}",
-                        spec.id
-                    );
-                    recovery.due = Instant::now().checked_add(self.recovery_delay);
-                    return Vec::new();
-                }
-                log::warn!(
-                    "TxFlow trade recovery for {} failed; trades during the outage are missing: {error:#}",
-                    spec.id
-                );
-            }
-        }
-        let released = get_atomic_clock_realtime().get_time_ns();
-        for held in recovering
-            .remove(&index)
-            .map(|r| r.held)
-            .unwrap_or_default()
-        {
-            mark.record(&held.key);
-            let mut tick = held.tick;
-            tick.ts_init = released;
-            out.push(Data::Trade(tick));
-        }
-        out
     }
 
     fn contexts(
@@ -857,7 +704,6 @@ mod tests {
         let cancel = CancellationToken::new();
         Ok((
             Stream {
-                http: TxflowHttpClient::new("http://127.0.0.1:9", 1)?,
                 config: TxflowDataClientConfig {
                     url_ws,
                     io_timeout_secs: 2,
@@ -869,7 +715,6 @@ mod tests {
                 sender: EventSender::from(sender),
                 cancel: cancel.clone(),
                 connected: Arc::default(),
-                recovery_delay: Duration::ZERO,
                 stamps: Stamps::default(),
             },
             cancel,
@@ -1054,37 +899,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_new_trade_subscriber_does_not_inherit_the_previous_outage() -> anyhow::Result<()> {
-        let spec = btc()?;
-        let (sender, _events) = mpsc::unbounded_channel();
-        let (stream, _) = stream(String::new(), sender)?;
-        let row = json!({"coin":"BTC-USDC","instrumentId":1,"side":"B","px":"60000.0",
-            "sz":"0.0010","time":100,"hash":"0x1","tid":7,"users":["0xa","0xb"]})
-        .to_string();
-        let wire: WireTrade = serde_json::from_str(&row)?;
-        let mut trades = Carried::default();
-        let first = Demand::from([((Channel::Trades, spec.id), 1)]);
-        assert_eq!(stream.own_trades(&first, &mut trades), HashSet::from([1]));
-        assert!(stream.own_trades(&first, &mut trades).is_empty());
-        trades.recovering.entry(1).or_default().held.push(Held {
-            key: TradeKey::of(&wire)?,
-            tick: wire.tick(spec, 0.into())?,
-        });
-        let again = Demand::from([((Channel::Trades, spec.id), 2)]);
-        assert_eq!(stream.own_trades(&again, &mut trades), HashSet::from([1]));
-        assert!(trades.recovering.is_empty());
-        let body = json!({"success":true,"code":0,"data":[serde_json::from_str::<serde_json::Value>(&row)?]});
-        let stale = stream.recovered(
-            1,
-            1,
-            Ok((serde_json::to_vec(&body)?, 5.into())),
-            &mut trades,
-        );
-        assert_eq!(stale, Vec::<Data>::new());
-        Ok(())
-    }
-
     #[tokio::test]
     async fn sequence_gap_resubscribes_and_restarts_from_snapshot() -> anyhow::Result<()> {
         for (invalid, previous) in [(12, 13), (13, 13), (15, 14)] {
@@ -1247,99 +1061,6 @@ mod tests {
         timeout(Duration::from_secs(8), server).await???;
         cancel.cancel();
         task.await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn reconnect_backfills_outage_trades_from_rest_once() -> anyhow::Result<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let now = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
-        let trade = |tid: u64, time: u64, px: &str, hash: &str| {
-            json!({"coin":"BTC-USDC","instrumentId":1,"side":"B","px":px,"sz":"0.0010",
-                "time":time,"hash":hash,"tid":tid,"users":["0xa","0xb"]})
-        };
-        let (a, b, c) = (
-            trade(1, now + 10, "60000.0", "0xa"),
-            trade(2, now + 20, "60001.0", "0xb"),
-            trade(3, now + 30, "60002.0", "0xc"),
-        );
-        let mut rest = vec![c.clone(), b.clone(), a.clone()];
-        for (row, tid) in rest.iter_mut().zip([9003, 9002, 9001]) {
-            row["tid"] = json!(tid);
-        }
-        let body = json!({"success":true,"code":0,"data":rest}).to_string();
-        let http = TcpListener::bind("127.0.0.1:0").await?;
-        let url_http = format!("http://{}", http.local_addr()?);
-        let http_task = tokio::spawn(async move {
-            let (mut socket, _) = http.accept().await?;
-            let mut request = Vec::new();
-            while !request.ends_with(b"}") {
-                anyhow::ensure!(socket.read_buf(&mut request).await? > 0, "short request");
-            }
-            anyhow::ensure!(String::from_utf8_lossy(&request).contains(r#""type":"trades""#));
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(reply.as_bytes()).await?;
-            anyhow::Ok(())
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("ws://{}", listener.local_addr()?);
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await?;
-            let mut first = accept_async(tcp).await?;
-            next_text(&mut first).await?;
-            first
-                .send(Message::text(
-                    json!({"channel":"trades","data":[a]}).to_string(),
-                ))
-                .await?;
-            first.close(None).await?;
-            let (tcp, _) = listener.accept().await?;
-            let mut second = accept_async(tcp).await?;
-            next_text(&mut second).await?;
-            second
-                .send(Message::text(
-                    json!({"channel":"trades","data":[c]}).to_string(),
-                ))
-                .await?;
-            while let Some(Ok(message)) = second.next().await {
-                if message.to_text().is_ok_and(|text| text.contains("ping")) {
-                    second.send(Message::text(r#"{"method":"PONG"}"#)).await?;
-                }
-            }
-            anyhow::Ok(())
-        });
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let (mut stream, cancel) = stream(url, tx)?;
-        stream.http = TxflowHttpClient::new(&url_http, 2)?;
-        stream.recovery_delay = Duration::from_millis(200);
-        let id = btc()?.id;
-        let (_demand, rx) = watch::channel(want([(Channel::Trades, id)]));
-        let task = tokio::spawn(stream.connect_and_run(rx).await?);
-        let mut ids = Vec::new();
-        let mut inits = Vec::new();
-        while ids.len() < 3 {
-            let Some(DataEvent::Data(Data::Trade(tick))) =
-                timeout(Duration::from_secs(8), events.recv()).await?
-            else {
-                anyhow::bail!("unexpected event");
-            };
-            ids.push(tick.trade_id.to_string());
-            inits.push(tick.ts_init);
-        }
-        assert_eq!(ids, ["1", "9002", "3"]);
-        assert!(inits.is_sorted(), "replay would reorder {ids:?}: {inits:?}");
-        assert!(
-            timeout(Duration::from_millis(300), events.recv())
-                .await
-                .is_err()
-        );
-        http_task.await??;
-        cancel.cancel();
-        task.await?;
-        server.abort();
         Ok(())
     }
 

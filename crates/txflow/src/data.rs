@@ -56,7 +56,6 @@ use crate::{
     http::TxflowHttpClient,
     parse::{TickSpec, candle_interval, interval_open},
     poll::{BarSub, Poller, Polls, now_ms},
-    recovery::RECOVERY_DELAY,
     websocket::{Channel, Demand, Stream},
 };
 
@@ -312,8 +311,6 @@ impl DataClient for TxflowDataClient {
         let stream = Stream {
             connected: Arc::clone(&connected),
             config: self.config.clone(),
-            http: self.http.clone(),
-            recovery_delay: RECOVERY_DELAY,
             stamps: stamps.clone(),
             specs: specs.iter().map(|spec| (spec.index, *spec)).collect(),
             sender: self.sender.clone(),

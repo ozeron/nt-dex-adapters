@@ -422,10 +422,6 @@ pub struct WireTrade<'a> {
     pub sz: &'a str,
     pub time: u64,
     pub tid: u64,
-    #[serde(default, borrow)]
-    pub hash: Option<&'a str>,
-    #[serde(default, borrow)]
-    pub users: Vec<&'a str>,
 }
 
 impl WireTrade<'_> {
@@ -1187,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn rest_trades_order_same_millisecond_fills_by_tid_and_allow_null_hashes() -> anyhow::Result<()>
+    fn rest_trades_order_same_millisecond_fills_by_tid_and_ignore_null_hashes() -> anyhow::Result<()>
     {
         let spec = btc_spec()?;
         let body = r#"{"success":true,"code":0,"data":[
