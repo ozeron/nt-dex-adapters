@@ -1,0 +1,1 @@
+{"ts_recv_ns":1795977197495644000,"source":"wss://ws.rise.trade/ws","connection":0,"channel":"ticker","raw":"{\"type\":\"subscribed\",\"method\":\"subscribe\",\"status\":\"error\",\"message\":\"Failed to subscribe to ticker: invalid channel: ticker\",\"channel\":\"ticker\",\"data\":{}}"}
