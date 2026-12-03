@@ -1,4 +1,7 @@
 //! Native market identity and fixed-point parsing.
+//! Prices must be positive and on tick. A book level may also sit at exactly zero: AAPL-USD showed
+//! a displayed 36.05 bid at price 0 from 2026-11-30 (`test_data/level2-AAPL-zero-bid.jsonl`).
+//! `NautilusTrader` prices may be zero, so the level is kept rather than dropping the whole book.
 
 use anyhow::Context;
 use nautilus_model::{
@@ -39,6 +42,13 @@ pub(crate) fn price(value: &str, increment: Price) -> anyhow::Result<Price> {
         "price {value} is off Qfex tick {increment}"
     );
     Price::from_decimal_dp(decimal, increment.precision).context("invalid Qfex price")
+}
+
+pub(crate) fn book_price(value: &str, increment: Price) -> anyhow::Result<Price> {
+    if Decimal::from_str_exact(value)?.is_zero() {
+        return Ok(Price::from_raw(0, increment.precision));
+    }
+    price(value, increment)
 }
 
 pub(crate) fn size(value: &str, increment: Quantity) -> anyhow::Result<Quantity> {

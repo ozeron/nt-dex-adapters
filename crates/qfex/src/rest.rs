@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::{
-    common::{price, size},
+    common::{book_price, price, size},
     parse::TickSpec,
 };
 
@@ -72,7 +72,7 @@ pub(crate) fn book(body: &[u8], spec: TickSpec, depth: Option<usize>) -> anyhow:
             if Decimal::from_str_exact(raw_size)?.is_zero() {
                 continue;
             }
-            let px = price(raw_price, spec.tick)?;
+            let px = book_price(raw_price, spec.tick)?;
             anyhow::ensure!(
                 previous.is_none_or(|old| if side == OrderSide::Buy {
                     px < old
