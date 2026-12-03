@@ -4573,6 +4573,7 @@ dependencies = [
  "nt-dex-aster",
  "nt-dex-ondo-perps",
  "nt-dex-qfex",
+ "nt-dex-risex",
  "nt-dex-txflow",
  "nt-dex-variational",
  "rust_decimal",
@@ -4624,6 +4625,33 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "nt-dex-risex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow",
+ "async-trait",
+ "crc32fast",
+ "flate2",
+ "futures-util",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "nautilus-network",
+ "nautilus-serialization",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+ "ustr",
 ]
 
 [[package]]

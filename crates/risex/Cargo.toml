@@ -1,0 +1,38 @@
+[package]
+name = "nt-dex-risex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Catalog encoding for `RisexOpenInterest`; the node enables it, the adapter stays light.
+arrow = ["dep:arrow", "dep:nautilus-serialization", "nautilus-serialization/arrow"]
+
+[dependencies]
+anyhow = "1"
+arrow = { version = "59", optional = true }
+async-trait = "0.1"
+crc32fast = "1"
+futures-util = "0.3"
+log = "0.4"
+nautilus-common.workspace = true
+nautilus-core.workspace = true
+nautilus-model.workspace = true
+nautilus-network.workspace = true
+nautilus-serialization = { workspace = true, optional = true }
+rust_decimal = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
+url = "2"
+ustr = "1"
+
+[dev-dependencies]
+flate2 = "1"
+
+[lints]
+workspace = true

@@ -8,6 +8,7 @@
 //!   Parquet catalog.
 //! - `record-ondo`, `import-ondo-trades` and `replay-ondo` cover Ondo market data.
 //! - `record-txflow`, `replay-txflow` and `reconcile-txflow` cover `TxFlow` market data.
+//! - `record-risex` and `replay-risex` cover `RISEx` market data.
 //! - `record-variational` records Omni perpetual mark observations.
 //! - `replay-variational` replays catalog marks through a data-only backtest.
 //! - `summary <catalog-dir>` prints what a catalog holds.
@@ -17,6 +18,7 @@
 mod ondo;
 mod qfex;
 mod record;
+mod risex;
 mod txflow;
 mod variational;
 
@@ -44,6 +46,8 @@ const USAGE: &str = "usage:
   nt-dex-node record-txflow <catalog-dir> [--seconds N] [--debug-frames] [NAME...]
   nt-dex-node replay-txflow <catalog-dir>
   nt-dex-node reconcile-txflow <catalog-dir>
+  nt-dex-node record-risex <catalog-dir> [--seconds N] [--debug-frames] [BASE...]
+  nt-dex-node replay-risex <catalog-dir> [--offline]
   nt-dex-node record-ondo <catalog-dir> [--seconds N] [--depth[=N|full]] [--depth-for=SYMBOL:N|full] [--debug-frames] [SYMBOL...]
   nt-dex-node import-ondo-trades <catalog-dir> <markets.jsonl> <trades.jsonl> <SYMBOL> <YYYY-MM-DD>
   nt-dex-node replay-ondo <catalog-dir>
@@ -265,6 +269,8 @@ async fn main() -> anyhow::Result<()> {
         ["record-txflow", dir, args @ ..] => txflow::record(dir, args).await,
         ["replay-txflow", dir] => txflow::replay(dir),
         ["reconcile-txflow", dir] => txflow::reconcile(dir).await,
+        ["record-risex", dir, args @ ..] => risex::record(dir, args).await,
+        ["replay-risex", dir, args @ ..] => risex::replay(dir, args).await,
         ["record-ondo", catalog_dir, args @ ..] => ondo::record(catalog_dir, args).await,
         [
             "import-ondo-trades",
