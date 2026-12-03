@@ -4573,7 +4573,9 @@ dependencies = [
  "nt-dex-aster",
  "nt-dex-ondo-perps",
  "nt-dex-qfex",
+ "nt-dex-txflow",
  "nt-dex-variational",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tempfile",
@@ -4630,6 +4632,28 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ra-ap-rustc_lexer",
+]
+
+[[package]]
+name = "nt-dex-txflow"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-live",
+ "nautilus-model",
+ "nautilus-network",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
 ]
 
 [[package]]

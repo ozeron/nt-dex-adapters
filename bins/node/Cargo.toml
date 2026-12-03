@@ -25,6 +25,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 nt-dex-variational = { path = "../../crates/variational" }
+nt-dex-txflow = { path = "../../crates/txflow" }
+rust_decimal = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]

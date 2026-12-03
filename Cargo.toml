@@ -5,6 +5,7 @@ members = [
     "crates/qfex",
     "crates/ondo-perps",
     "crates/variational",
+    "crates/txflow",
     "bins/node",
     "tools/capture",
     "tools/rust-comments",
