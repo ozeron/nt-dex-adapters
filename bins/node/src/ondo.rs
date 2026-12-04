@@ -691,7 +691,7 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
     replay_venue(dir, ONDO_PERPS)
 }
 
-fn replay_engine(
+pub(crate) fn replay_engine(
     venue: &str,
     has_books: bool,
     instruments: &[InstrumentAny],
