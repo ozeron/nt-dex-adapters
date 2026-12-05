@@ -1,7 +1,10 @@
 //! Pure QFEX reference data, trade and pulsed book decoders.
-//! `lot_size` is the published order lot. `size_increment` is the step sizes arrive in: the lot,
-//! unless `SIZE_INCREMENTS` declares a finer step the venue was seen printing. IBIT-USD publishes
-//! a 0.01 lot but printed a 28.399 trade on 2026-11-29 (`test_data/trade-IBIT-off-lot.jsonl`).
+//! `lot_size` is the published order lot. `size_increment` is the step sizes arrive in, declared
+//! once for the venue as `SIZE_INCREMENT` (8 decimals). QFEX prints fills finer than the lot:
+//! IBIT-USD (0.01 lot) printed 28.399 on 2026-11-29 (`test_data/trade-IBIT-off-lot.jsonl`), and
+//! liquidations leave fractional positions that print as 5.696484 or 0.00041497
+//! (`test_data/trade-sub-lot.jsonl`). The public 1-minute taker volume confirms those sizes. A
+//! size finer than 8 decimals is still quarantined, never rounded.
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
@@ -19,9 +22,9 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::common::{instrument_id, price, size};
+use crate::common::{book_price, instrument_id, price, size};
 
-const SIZE_INCREMENTS: &[(&str, &str)] = &[("IBIT-USD", "0.001")];
+const SIZE_INCREMENT: &str = "0.00000001";
 
 #[derive(Clone, Copy, Debug)]
 pub struct TickSpec {
@@ -104,10 +107,7 @@ pub fn instruments(body: &[u8], received: UnixNanos) -> anyhow::Result<Vec<Instr
 }
 
 fn size_increment(symbol: &str, lot: Quantity) -> anyhow::Result<Quantity> {
-    let Some(&(_, declared)) = SIZE_INCREMENTS.iter().find(|(name, _)| *name == symbol) else {
-        return Ok(lot);
-    };
-    let increment: Quantity = declared.parse().map_err(anyhow::Error::msg)?;
+    let increment: Quantity = SIZE_INCREMENT.parse().map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
         lot.as_decimal()
             .checked_rem(increment.as_decimal())
@@ -337,7 +337,7 @@ impl WireBook<'_> {
         deltas.push(reset);
         if let (Some([bid, _]), Some([ask, _])) = (self.bids.first(), self.asks.first()) {
             anyhow::ensure!(
-                price(bid, spec.tick)? < price(ask, spec.tick)?,
+                book_price(bid, spec.tick)? < book_price(ask, spec.tick)?,
                 "crossed Qfex depth for {}",
                 spec.id
             );
@@ -345,7 +345,7 @@ impl WireBook<'_> {
         for (side, levels) in [(OrderSide::Buy, &self.bids), (OrderSide::Sell, &self.asks)] {
             let mut previous = None;
             for [raw_price, raw_size] in levels.iter().take(usize::from(limit)) {
-                let px = price(raw_price, spec.tick)?;
+                let px = book_price(raw_price, spec.tick)?;
                 anyhow::ensure!(
                     previous.is_none_or(|old| if side == OrderSide::Buy {
                         px < old
@@ -434,8 +434,8 @@ mod tests {
                         .context("missing two-sided BBO")?;
                     assert_eq!(quote.bid_price.to_string(), "7283.5");
                     assert_eq!(quote.ask_price.to_string(), "7283.6");
-                    assert_eq!(quote.bid_size.to_string(), "0.391");
-                    assert_eq!(quote.ask_size.to_string(), "2.144");
+                    assert_eq!(quote.bid_size.to_string(), "0.39100000");
+                    assert_eq!(quote.ask_size.to_string(), "2.14400000");
                     assert_eq!(quote.ts_init, row.ts_recv_ns);
                     assert_eq!(quote.ts_event, event);
                 }
@@ -496,14 +496,74 @@ mod tests {
             anyhow::bail!("missing contract")
         };
         assert_eq!(def.lot_size.to_string(), "0.01");
-        assert_eq!(def.size_increment.to_string(), "0.001");
+        assert_eq!(def.size_increment.to_string(), "0.00000001");
         let spec = TickSpec::from(def);
         let row: Capture =
             serde_json::from_str(include_str!("../test_data/trade-IBIT-off-lot.jsonl"))?;
         let trade: WireTrade = serde_json::from_str(&row.raw)?;
         let tick = trade.tick(spec, row.ts_recv_ns)?;
-        assert_eq!(tick.size.to_string(), "28.399");
+        assert_eq!(tick.size.as_decimal().normalize().to_string(), "28.399");
         assert_eq!(tick.size.precision, def.size_precision);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_price_bid_keeps_the_whole_book() -> anyhow::Result<()> {
+        let spec = fixture_spec(include_str!("../test_data/refdata.jsonl"))?;
+        let row: Capture =
+            serde_json::from_str(include_str!("../test_data/level2-AAPL-zero-bid.jsonl"))?;
+        let book: WireBook = serde_json::from_str(&row.raw)?;
+        let batch = book.snapshot(spec, row.ts_recv_ns, 20)?;
+        assert_eq!(batch.deltas.len(), book.bids.len() + book.asks.len() + 1);
+        let bids: Vec<_> = batch
+            .deltas
+            .iter()
+            .filter(|delta| delta.order.side == Some(OrderSide::Buy))
+            .collect();
+        let best = bids.first().context("missing bid")?;
+        assert_eq!(best.order.price.to_string(), "359.24");
+        let zero = bids.last().context("missing bid")?;
+        assert!(zero.order.price.is_zero());
+        assert_eq!(zero.order.price.precision, spec.tick.precision);
+        assert_eq!(
+            zero.order.size.as_decimal().normalize().to_string(),
+            "36.05"
+        );
+        assert!(
+            price("0", spec.tick).is_err(),
+            "trades and quotes still need a positive price"
+        );
+        assert!(book_price("-0.01", spec.tick).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sub_lot_liquidation_fills_keep_exact_size() -> anyhow::Result<()> {
+        let row: Capture = serde_json::from_str(include_str!("../test_data/refdata.jsonl"))?;
+        let defs = instruments(row.raw.as_bytes(), row.ts_recv_ns)?;
+        let Some(InstrumentAny::CryptoPerpetual(def)) = defs.first() else {
+            anyhow::bail!("missing contract")
+        };
+        assert_eq!(def.lot_size.to_string(), "0.001");
+        assert_eq!(def.size_increment.to_string(), "0.00000001");
+        let mut sizes = Vec::new();
+        for line in include_str!("../test_data/trade-sub-lot.jsonl").lines() {
+            let row: Capture = serde_json::from_str(line)?;
+            let trade: WireTrade = serde_json::from_str(&row.raw)?;
+            let spec = TickSpec {
+                id: instrument_id(trade.symbol)?,
+                ..TickSpec::from(def)
+            };
+            let tick = trade.tick(spec, row.ts_recv_ns)?;
+            assert_eq!(tick.size.precision, 8);
+            sizes.push(tick.size.as_decimal().normalize().to_string());
+        }
+        assert_eq!(sizes, ["5.696484", "0.000516", "0.000544", "0.00041497"]);
+        let spec = TickSpec::from(def);
+        assert!(
+            size("0.000000001", spec.lot).is_err(),
+            "9 decimals is quarantined"
+        );
         Ok(())
     }
 
