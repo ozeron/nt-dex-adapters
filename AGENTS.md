@@ -16,3 +16,5 @@ Use `common`, `http`, `websocket`, `parse.rs`, `config.rs`, `data.rs`, and `fact
 Keep `nautilus-*` pins in the root manifest. Verify an upgrade across the adapter crates and node together.
 
 Keep Rust comments in the leading file header. Use `//!` for file documentation. `scripts/gate.sh` checks this rule before Clippy.
+
+Each crate builds its integration tests into one binary. `tests/all.rs` declares every test file as a module, and the manifest sets `autotests = false`. Each test binary links Nautilus at about 200 MB, so one binary per file multiplies build time and disk. Add a new test file as a `mod` line in `tests/all.rs`, and filter it with `--test integration <file>::`.

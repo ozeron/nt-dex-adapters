@@ -26,14 +26,14 @@ cargo test           # venue crate only
 bacon                # re-check on every save (`bacon clippy`, `bacon test`)
 
 cargo run -p nt-dex-capture -- --minutes 30                 # record a raw session to captures/aster/
-cargo test -p nt-dex-aster --test replay -- --nocapture     # replay it through the adapter, check against the venue
+cargo test -p nt-dex-aster --test integration replay:: -- --nocapture  # replay it through the adapter, check against the venue
 cargo run -p nt-dex-aster --example data_tester BTCUSDT     # live smoke test inside a LiveNode
 cargo run -p nt-dex-node -- import-capture <capture> <dir>  # capture -> Parquet catalog
 cargo run --release -p nt-dex-node -- record <dir> --minutes 5 BTCUSDT ETHUSDT  # live feed -> Parquet catalog
 cargo run --release -p nt-dex-node -- record <dir> --all     # every trading instrument
 cargo run --release -p nt-dex-node -- record-ondo <dir> --seconds 60 --depth=full US500-USD.P
 cargo run --release -p nt-dex-node -- replay-ondo <dir>
-cargo test -p nt-dex-aster --test live_client               # data client against a mock venue on real sockets
+cargo test -p nt-dex-aster --test integration live_client::  # data client against a mock venue on real sockets
 cargo run -p nt-dex-aster --example book_stress -- preflight 15   # compare L2 with a separate live top-20 stream
 cargo run -p nt-dex-aster --example book_stress -- recovery 10 1  # one round of live recovery checks, about 46 seconds
 cargo run -p nt-dex-node -- summary <dir>                   # read the catalog back
@@ -171,8 +171,8 @@ cargo run -p nt-dex-node -- record-risex /tmp/risex-sample --seconds 300 BTC ETH
 cargo run -p nt-dex-node -- summary /tmp/risex-sample
 cargo run -p nt-dex-node -- replay-risex /tmp/risex-sample
 python3 scripts/capture_risex.py captures/risex/session.jsonl.gz --markets 1 2 4 --seconds 3600 --reconnect-seconds 1200
-cargo test -p nt-dex-risex --test replay -- --nocapture   # newest raw capture through the parsers
-cargo test -p nt-dex-risex --test live_requests -- --ignored   # Nautilus requests against mainnet REST
+cargo test -p nt-dex-risex --test integration replay:: -- --nocapture   # newest raw capture through the parsers
+cargo test -p nt-dex-risex --test integration live_requests:: -- --ignored   # Nautilus requests against mainnet REST
 ```
 
 The raw capture keeps every frame of every connection. The raw replay fails if a venue trade went missing while a socket was live, and reports the trades that fell between connections.

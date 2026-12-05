@@ -1,6 +1,6 @@
 //! Exercise the public Nautilus request/response path against `RISEx` mainnet.
 //! Responses are trimmed to their bounds as the data engine trims them before delivery.
-//! Run with `cargo test -p nt-dex-risex --test live_requests -- --ignored`.
+//! Run with `cargo test -p nt-dex-risex --test integration live_requests:: -- --ignored`.
 
 #![allow(clippy::too_many_lines, reason = "one end-to-end request scenario")]
 

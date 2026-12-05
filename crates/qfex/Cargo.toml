@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+autotests = false
 
 [dependencies]
 anyhow = "1"
@@ -24,3 +25,7 @@ url = "2"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/all.rs"

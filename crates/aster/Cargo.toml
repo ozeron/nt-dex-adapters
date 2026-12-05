@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+autotests = false
 
 [dependencies]
 ahash = "0.8"
@@ -35,3 +36,7 @@ tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/all.rs"
