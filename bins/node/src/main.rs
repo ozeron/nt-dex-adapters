@@ -11,10 +11,12 @@
 //! - `record-risex` and `replay-risex` cover `RISEx` market data.
 //! - `record-variational` records Omni perpetual mark observations.
 //! - `replay-variational` replays catalog marks through a data-only backtest.
+//! - `record-grvt`, `replay-grvt` and `reconcile-grvt` cover GRVT public market data.
 //! - `summary <catalog-dir>` prints what a catalog holds.
 
 #![expect(clippy::print_stdout, reason = "command-line tool reporting results")]
 
+mod grvt;
 mod ondo;
 mod qfex;
 mod record;
@@ -53,6 +55,9 @@ const USAGE: &str = "usage:
   nt-dex-node replay-ondo <catalog-dir>
   nt-dex-node record-variational <catalog-dir> [--minutes N] [--debug-frames] [--rest] [SYMBOL...]
   nt-dex-node replay-variational <catalog-dir> [YYYY-MM-DD]
+  nt-dex-node record-grvt <catalog-dir> [--seconds N] [--debug-frames] [SYMBOL...]
+  nt-dex-node replay-grvt <catalog-dir>
+  nt-dex-node reconcile-grvt <catalog-dir>
   nt-dex-node summary <catalog-dir>";
 
 fn open_catalog(dir: &str) -> ParquetDataCatalog {
@@ -271,6 +276,9 @@ async fn main() -> anyhow::Result<()> {
         ["reconcile-txflow", dir] => txflow::reconcile(dir).await,
         ["record-risex", dir, args @ ..] => risex::record(dir, args).await,
         ["replay-risex", dir, args @ ..] => risex::replay(dir, args).await,
+        ["record-grvt", dir, args @ ..] => grvt::record(dir, args).await,
+        ["replay-grvt", dir] => grvt::replay(dir),
+        ["reconcile-grvt", dir] => grvt::reconcile(dir).await,
         ["record-ondo", catalog_dir, args @ ..] => ondo::record(catalog_dir, args).await,
         [
             "import-ondo-trades",
