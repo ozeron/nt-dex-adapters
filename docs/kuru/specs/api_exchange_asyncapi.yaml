@@ -1,0 +1,631 @@
+asyncapi: 3.0.0
+info:
+  title: Kuru Exchange WebSocket API
+  version: 1.0.0
+  description: |
+    Binary market and user streams with JSON subscription controls.
+    Example market addresses refer to the October 15 mainnet deployment.
+    These schemas describe client subscription controls and server recovery
+    controls. Market makers can use proposed or voted views for earlier delivery
+    with client-side branch reconciliation; finalized remains available for
+    confirmed state. Decoded binary frame shapes are
+    documented on the Exchange WebSocket overview and topic reference pages.
+defaultContentType: application/json
+servers:
+  mainnet:
+    host: gateway.mainnet.kuru.io
+    protocol: wss
+    description: Monad mainnet Exchange Gateway WebSocket. Use mainnet market addresses.
+  testnet:
+    host: gateway.testnet.kuru.io
+    protocol: wss
+    description: Monad testnet Exchange Gateway WebSocket.
+channels:
+  l2Delta:
+    address: /ws
+    title: Subscribe to L2 deltas
+    summary: Bootstrap, replay, and follow finalized order-book changes for one market.
+    messages:
+      request:
+        $ref: '#/components/messages/L2DeltaSubscription'
+  trades:
+    address: /ws
+    title: Subscribe to market trades
+    summary: Replay and follow finalized fills for one market.
+    messages:
+      request:
+        $ref: '#/components/messages/TradesSubscription'
+  l2Book:
+    address: /ws
+    title: Subscribe to L2 book snapshots
+    summary: Receive complete finalized order-book snapshots on a fixed cadence.
+    messages:
+      request:
+        $ref: '#/components/messages/L2BookSubscription'
+  bbo:
+    address: /ws
+    title: Subscribe to BBO snapshots
+    summary: Receive finalized best bid and offer snapshots.
+    messages:
+      request:
+        $ref: '#/components/messages/BboSubscription'
+  allMids:
+    address: /ws
+    title: Subscribe to all mids
+    summary: Receive finalized mid prices for every active market.
+    messages:
+      request:
+        $ref: '#/components/messages/AllMidsSubscription'
+  userOrders:
+    address: /ws
+    title: Subscribe to user orders
+    summary: Follow replayable order events with periodic full snapshots.
+    messages:
+      request:
+        $ref: '#/components/messages/UserOrdersSubscription'
+  userBalances:
+    address: /ws
+    title: Subscribe to user balances
+    summary: Follow replayable balance updates with periodic full snapshots.
+    messages:
+      request:
+        $ref: '#/components/messages/UserBalancesSubscription'
+  userTrades:
+    address: /ws
+    title: Subscribe to user trades
+    summary: Replay and follow finalized taker- and active-maker-side executions.
+    messages:
+      request:
+        $ref: '#/components/messages/UserTradesSubscription'
+  control:
+    address: /ws
+    title: Manage subscriptions and connection liveness
+    summary: Unsubscribe an ID or send an application-level ping.
+    messages:
+      unsubscribe:
+        $ref: '#/components/messages/UnsubscribeRequest'
+      ping:
+        $ref: '#/components/messages/PingRequest'
+      acknowledgement:
+        $ref: '#/components/messages/Acknowledgement'
+      pong:
+        $ref: '#/components/messages/PongResponse'
+      error:
+        $ref: '#/components/messages/ErrorResponse'
+      marketResync:
+        $ref: '#/components/messages/MarketResyncResponse'
+      userResync:
+        $ref: '#/components/messages/UserResyncResponse'
+      resubscribe:
+        $ref: '#/components/messages/ResubscribeResponse'
+operations:
+  subscribeL2Delta:
+    action: receive
+    channel: {$ref: '#/channels/l2Delta'}
+    messages: [{$ref: '#/channels/l2Delta/messages/request'}]
+  subscribeTrades:
+    action: receive
+    channel: {$ref: '#/channels/trades'}
+    messages: [{$ref: '#/channels/trades/messages/request'}]
+  subscribeL2Book:
+    action: receive
+    channel: {$ref: '#/channels/l2Book'}
+    messages: [{$ref: '#/channels/l2Book/messages/request'}]
+  subscribeBbo:
+    action: receive
+    channel: {$ref: '#/channels/bbo'}
+    messages: [{$ref: '#/channels/bbo/messages/request'}]
+  subscribeAllMids:
+    action: receive
+    channel: {$ref: '#/channels/allMids'}
+    messages: [{$ref: '#/channels/allMids/messages/request'}]
+  subscribeUserOrders:
+    action: receive
+    channel: {$ref: '#/channels/userOrders'}
+    messages: [{$ref: '#/channels/userOrders/messages/request'}]
+  subscribeUserBalances:
+    action: receive
+    channel: {$ref: '#/channels/userBalances'}
+    messages: [{$ref: '#/channels/userBalances/messages/request'}]
+  subscribeUserTrades:
+    action: receive
+    channel: {$ref: '#/channels/userTrades'}
+    messages: [{$ref: '#/channels/userTrades/messages/request'}]
+  unsubscribe:
+    action: receive
+    channel: {$ref: '#/channels/control'}
+    messages: [{$ref: '#/channels/control/messages/unsubscribe'}]
+  ping:
+    action: receive
+    channel: {$ref: '#/channels/control'}
+    messages: [{$ref: '#/channels/control/messages/ping'}]
+  sendAcknowledgement:
+    action: send
+    channel: {$ref: '#/channels/control'}
+    messages: [{$ref: '#/channels/control/messages/acknowledgement'}]
+  sendPong:
+    action: send
+    channel: {$ref: '#/channels/control'}
+    messages: [{$ref: '#/channels/control/messages/pong'}]
+  sendError:
+    action: send
+    channel: {$ref: '#/channels/control'}
+    messages: [{$ref: '#/channels/control/messages/error'}]
+  sendMarketResync:
+    action: send
+    channel: {$ref: '#/channels/control'}
+    messages: [{$ref: '#/channels/control/messages/marketResync'}]
+  sendUserResync:
+    action: send
+    channel: {$ref: '#/channels/control'}
+    messages: [{$ref: '#/channels/control/messages/userResync'}]
+  sendResubscribe:
+    action: send
+    channel: {$ref: '#/channels/control'}
+    messages: [{$ref: '#/channels/control/messages/resubscribe'}]
+components:
+  messages:
+    L2DeltaSubscription:
+      name: L2DeltaSubscription
+      title: l2Delta@f subscription
+      payload: {$ref: '#/components/schemas/L2DeltaSubscription'}
+      examples:
+        - payload:
+            op: sub
+            id: 1
+            t: l2Delta@f
+            m: '0x8121EE960066e4344A213F9aC7502395502aEe7a'
+            feedEpoch: 0
+            seq: 1022
+    TradesSubscription:
+      name: TradesSubscription
+      title: trades@f subscription
+      payload: {$ref: '#/components/schemas/TradesSubscription'}
+      examples:
+        - payload:
+            op: sub
+            id: 2
+            t: trades@f
+            m: '0x8121EE960066e4344A213F9aC7502395502aEe7a'
+            feedEpoch: 0
+            seq: 1022
+    L2BookSubscription:
+      name: L2BookSubscription
+      title: l2Book@f subscription
+      payload: {$ref: '#/components/schemas/L2BookSubscription'}
+      examples:
+        - payload:
+            op: sub
+            id: 3
+            t: l2Book@f@500
+            m: '0x8121EE960066e4344A213F9aC7502395502aEe7a'
+            feedEpoch: 0
+            n: 20
+            g: sf
+            sf: 5
+            mt: 2
+            e: false
+    BboSubscription:
+      name: BboSubscription
+      title: bbo@f subscription
+      payload: {$ref: '#/components/schemas/BboSubscription'}
+      examples:
+        - payload:
+            op: sub
+            id: 4
+            t: bbo@f@500
+            m: '0x8121EE960066e4344A213F9aC7502395502aEe7a'
+            feedEpoch: 0
+    AllMidsSubscription:
+      name: AllMidsSubscription
+      title: allMids@f subscription
+      payload: {$ref: '#/components/schemas/AllMidsSubscription'}
+      examples:
+        - payload:
+            op: sub
+            id: 5
+            t: allMids@f@500
+            feedEpoch: 0
+    UserOrdersSubscription:
+      name: UserOrdersSubscription
+      title: userOrders subscription
+      payload: {$ref: '#/components/schemas/UserOrdersSubscription'}
+      examples:
+        - payload:
+            op: sub
+            id: 6
+            t: userOrders@f@300
+            u: 2
+            feedEpoch: 0
+            seq: 2951
+    UserBalancesSubscription:
+      name: UserBalancesSubscription
+      title: userBalances subscription
+      payload: {$ref: '#/components/schemas/UserBalancesSubscription'}
+      examples:
+        - payload:
+            op: sub
+            id: 7
+            t: userBalances@f@300
+            u: 2
+            feedEpoch: 0
+            seq: 2951
+    UserTradesSubscription:
+      name: UserTradesSubscription
+      title: userTrades@f subscription
+      payload: {$ref: '#/components/schemas/UserTradesSubscription'}
+      examples:
+        - payload:
+            op: sub
+            id: 8
+            t: userTrades@f
+            u: 2
+            feedEpoch: 0
+            seq: 2951
+    UnsubscribeRequest:
+      name: UnsubscribeRequest
+      title: Unsubscribe an active subscription ID
+      payload: {$ref: '#/components/schemas/UnsubscribeRequest'}
+      examples:
+        - payload:
+            op: unsub
+            id: 1
+    PingRequest:
+      name: PingRequest
+      title: Application-level liveness ping
+      payload: {$ref: '#/components/schemas/PingRequest'}
+      examples:
+        - payload:
+            op: ping
+            ts: 1784794509021
+    Acknowledgement:
+      name: Acknowledgement
+      title: Subscription or unsubscribe acknowledgement
+      payload: {$ref: '#/components/schemas/Acknowledgement'}
+      examples:
+        - payload:
+            op: ack
+            feedEpoch: 0
+            id: 1
+            t: l2Delta@f
+    PongResponse:
+      name: PongResponse
+      title: Application-level pong
+      payload: {$ref: '#/components/schemas/PongResponse'}
+      examples:
+        - payload:
+            op: pong
+            feedEpoch: 0
+            ts: 1784794509021
+    ErrorResponse:
+      name: ErrorResponse
+      title: Protocol error
+      payload: {$ref: '#/components/schemas/ErrorResponse'}
+      examples:
+        - payload:
+            op: err
+            feedEpoch: 0
+            id: 1
+            c: bad_options
+            msg: seq requires feedEpoch
+    MarketResyncResponse:
+      name: MarketResyncResponse
+      title: Rebootstrap one market stream
+      payload: {$ref: '#/components/schemas/MarketResyncResponse'}
+      examples:
+        - payload:
+            op: resync
+            feedEpoch: 0
+            t: l2Delta@f
+            m: '0x8121EE960066e4344A213F9aC7502395502aEe7a'
+            seq: 992500
+    UserResyncResponse:
+      name: UserResyncResponse
+      title: Recover one user stream
+      payload: {$ref: '#/components/schemas/UserResyncResponse'}
+      examples:
+        - payload:
+            op: resync
+            feedEpoch: 0
+            id: 8
+            t: userTrades@f
+            seq: 82000
+            latest: 83000
+            r: history_lost
+    ResubscribeResponse:
+      name: ResubscribeResponse
+      title: Recreate a removed subscription
+      payload: {$ref: '#/components/schemas/ResubscribeResponse'}
+      examples:
+        - payload:
+            op: resub
+            feedEpoch: 0
+            id: 1
+            t: trades@f
+            r: publication_gap
+  schemas:
+    L2DeltaSubscription:
+      type: object
+      additionalProperties: false
+      required: [op, id, t, m]
+      allOf:
+        - if: {required: [seq]}
+          then: {required: [feedEpoch]}
+      properties:
+        op: {type: string, enum: [sub]}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t: {type: string, enum: ['l2Delta@f']}
+        m: {$ref: '#/components/schemas/MarketAddress'}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        seq: {$ref: '#/components/schemas/ReplaySequence'}
+    TradesSubscription:
+      type: object
+      additionalProperties: false
+      required: [op, id, t, m]
+      allOf:
+        - if: {required: [seq]}
+          then: {required: [feedEpoch]}
+      properties:
+        op: {type: string, enum: [sub]}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t: {type: string, enum: ['trades@f']}
+        m: {$ref: '#/components/schemas/MarketAddress'}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        seq: {$ref: '#/components/schemas/ReplaySequence'}
+    L2BookSubscription:
+      type: object
+      additionalProperties: false
+      required: [op, id, t, m]
+      allOf:
+        - if:
+            properties:
+              g: {const: tick}
+            required: [g]
+          then:
+            required: [tk]
+            not:
+              anyOf:
+                - required: [sf]
+                - required: [mt]
+        - if:
+            properties:
+              g: {const: sf}
+            required: [g]
+          then:
+            required: [sf]
+            not: {required: [tk]}
+        - if:
+            properties:
+              g: {const: sf}
+              sf: {const: 5}
+            required: [g, sf]
+          else:
+            not: {required: [mt]}
+        - if:
+            anyOf:
+              - properties:
+                  g: {const: none}
+                required: [g]
+              - not: {required: [g]}
+          then:
+            not:
+              anyOf:
+                - required: [tk]
+                - required: [sf]
+                - required: [mt]
+      properties:
+        op: {type: string, enum: [sub]}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t:
+          type: string
+          pattern: '^l2Book@f@[1-9][0-9]*$'
+        m: {$ref: '#/components/schemas/MarketAddress'}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        n: {type: integer, minimum: 1, maximum: 200, default: 20}
+        g: {type: string, enum: [none, tick, sf], default: none}
+        tk:
+          allOf:
+            - {$ref: '#/components/schemas/ControlInteger'}
+            - {minimum: 1}
+        sf:
+          type: integer
+          minimum: 2
+          maximum: 5
+          description: Required with g=sf. Values outside 2 through 5 are rejected.
+        mt:
+          type: integer
+          enum: [1, 2, 5]
+          description: Optional mantissa bucket. Valid only when g=sf and sf=5.
+        e: {type: boolean, default: false}
+    BboSubscription:
+      type: object
+      additionalProperties: false
+      required: [op, id, t, m]
+      properties:
+        op: {type: string, enum: [sub]}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t:
+          type: string
+          pattern: '^bbo@f(@[1-9][0-9]*)?$'
+        m: {$ref: '#/components/schemas/MarketAddress'}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+    AllMidsSubscription:
+      type: object
+      additionalProperties: false
+      required: [op, id, t]
+      properties:
+        op: {type: string, enum: [sub]}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t:
+          type: string
+          pattern: '^allMids@f(@[1-9][0-9]*)?$'
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+    UserOrdersSubscription:
+      type: object
+      additionalProperties: false
+      required: [op, id, t, u]
+      allOf:
+        - if: {required: [seq]}
+          then: {required: [feedEpoch]}
+      properties:
+        op: {type: string, enum: [sub]}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t:
+          type: string
+          pattern: '^userOrders@[pvf](@[0-9]+)?$'
+          description: 'Duration floors to 0 (immediate), 100, 300 or 500 ms; omitted defaults to 300 ms. Proposed/voted updates require branch reconciliation.'
+        u: {$ref: '#/components/schemas/UserId'}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        seq: {$ref: '#/components/schemas/ReplaySequence'}
+    UserBalancesSubscription:
+      type: object
+      additionalProperties: false
+      required: [op, id, t, u]
+      allOf:
+        - if: {required: [seq]}
+          then: {required: [feedEpoch]}
+      properties:
+        op: {type: string, enum: [sub]}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t:
+          type: string
+          pattern: '^userBalances@[pvf](@[0-9]+)?$'
+          description: 'Duration floors to 0 (immediate), 100, 300 or 500 ms; omitted defaults to 300 ms. Proposed/voted updates require branch reconciliation.'
+        u: {$ref: '#/components/schemas/UserId'}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        seq: {$ref: '#/components/schemas/ReplaySequence'}
+    UserTradesSubscription:
+      type: object
+      additionalProperties: false
+      required: [op, id, t, u]
+      allOf:
+        - if: {required: [seq]}
+          then: {required: [feedEpoch]}
+      properties:
+        op: {type: string, enum: [sub]}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t: {type: string, enum: ['userTrades@p', 'userTrades@v', 'userTrades@f']}
+        u: {$ref: '#/components/schemas/UserId'}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        seq: {$ref: '#/components/schemas/ReplaySequence'}
+    UnsubscribeRequest:
+      type: object
+      additionalProperties: false
+      required: [op, id]
+      properties:
+        op: {type: string, enum: [unsub]}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+    PingRequest:
+      type: object
+      additionalProperties: false
+      required: [op]
+      properties:
+        op: {type: string, enum: [ping]}
+        ts: {$ref: '#/components/schemas/ControlInteger'}
+    Acknowledgement:
+      type: object
+      additionalProperties: false
+      required: [op, feedEpoch, id, t]
+      properties:
+        op: {type: string, enum: [ack]}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t: {type: string}
+    PongResponse:
+      type: object
+      additionalProperties: false
+      required: [op, feedEpoch]
+      properties:
+        op: {type: string, enum: [pong]}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        ts: {$ref: '#/components/schemas/ControlInteger'}
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [op, feedEpoch, c, msg]
+      properties:
+        op: {type: string, enum: [err]}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        id:
+          allOf:
+            - {$ref: '#/components/schemas/ControlInteger'}
+          description: Absent when parsing fails before a request ID is recovered.
+        c:
+          type: string
+          enum:
+            - bad_json
+            - bad_op
+            - bad_topic
+            - bad_market
+            - bad_user
+            - bad_view
+            - bad_duration
+            - bad_options
+            - feed_epoch_mismatch
+            - unsupported
+        msg: {type: string}
+    MarketResyncResponse:
+      type: object
+      additionalProperties: false
+      required: [op, feedEpoch, t, m, seq]
+      properties:
+        op: {type: string, enum: [resync]}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        t: {type: string}
+        m: {$ref: '#/components/schemas/MarketAddress'}
+        seq: {$ref: '#/components/schemas/ControlSequence'}
+    UserResyncResponse:
+      type: object
+      additionalProperties: false
+      required: [op, feedEpoch, id, t, r]
+      properties:
+        op: {type: string, enum: [resync]}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t:
+          type: string
+          pattern: '^user(Orders|Balances|Trades)@[fvp](@[1-9][0-9]*)?$'
+        seq:
+          allOf:
+            - {$ref: '#/components/schemas/ControlInteger'}
+          description: Optional last-processed cursor from which recovery may resume.
+        latest:
+          allOf:
+            - {$ref: '#/components/schemas/ControlInteger'}
+          description: Optional latest sequence indexed for this exact user stream.
+        r: {type: string, enum: [history_lost, baseline_unavailable]}
+    ResubscribeResponse:
+      type: object
+      additionalProperties: false
+      required: [op, feedEpoch, id, t, r]
+      properties:
+        op: {type: string, enum: [resub]}
+        feedEpoch: {$ref: '#/components/schemas/FeedEpoch'}
+        id: {$ref: '#/components/schemas/ControlInteger'}
+        t: {type: string}
+        r: {type: string, enum: [upstream_closed, publication_gap]}
+    MarketAddress:
+      type: string
+      pattern: '^0x[0-9a-f]{40}$'
+      description: Lowercase 20-byte market contract address.
+    UserId:
+      allOf:
+        - {$ref: '#/components/schemas/ControlInteger'}
+      description: Numeric Kuru user ID.
+    FeedEpoch:
+      allOf:
+        - {$ref: '#/components/schemas/ControlInteger'}
+      description: Feed namespace. Required when seq is supplied.
+    ReplaySequence:
+      allOf:
+        - {$ref: '#/components/schemas/ControlInteger'}
+      minimum: 1
+    ControlSequence:
+      allOf:
+        - {$ref: '#/components/schemas/ControlInteger'}
+      description: Server-supplied recovery sequence boundary.
+    ControlInteger:
+      type: integer
+      minimum: 0
+      maximum: 9007199254740991
+      description: JSON integer restricted to JavaScript's exact safe-integer range.

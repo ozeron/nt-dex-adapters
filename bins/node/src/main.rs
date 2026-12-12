@@ -11,12 +11,14 @@
 //! - `record-risex` and `replay-risex` cover `RISEx` market data.
 //! - `record-variational` records Omni perpetual mark observations.
 //! - `replay-variational` replays catalog marks through a data-only backtest.
+//! - `record-kuru`, `replay-kuru` and `reconcile-kuru` cover Kuru spot market data.
 //! - `record-grvt`, `replay-grvt` and `reconcile-grvt` cover GRVT public market data.
 //! - `summary <catalog-dir>` prints what a catalog holds.
 
 #![expect(clippy::print_stdout, reason = "command-line tool reporting results")]
 
 mod grvt;
+mod kuru;
 mod ondo;
 mod qfex;
 mod record;
@@ -57,6 +59,9 @@ const USAGE: &str = "usage:
   nt-dex-node replay-variational <catalog-dir> [YYYY-MM-DD]
   nt-dex-node record-grvt <catalog-dir> [--seconds N] [--debug-frames] [SYMBOL...]
   nt-dex-node replay-grvt <catalog-dir>
+  nt-dex-node record-kuru <catalog-dir> [--minutes N | --seconds N] [--all | SYMBOL...]
+  nt-dex-node replay-kuru <catalog-dir>
+  nt-dex-node reconcile-kuru <catalog-dir>
   nt-dex-node reconcile-grvt <catalog-dir>
   nt-dex-node summary <catalog-dir>";
 
@@ -276,6 +281,9 @@ async fn main() -> anyhow::Result<()> {
         ["reconcile-txflow", dir] => txflow::reconcile(dir).await,
         ["record-risex", dir, args @ ..] => risex::record(dir, args).await,
         ["replay-risex", dir, args @ ..] => risex::replay(dir, args).await,
+        ["record-kuru", dir, args @ ..] => kuru::record(dir, args).await,
+        ["replay-kuru", dir] => kuru::replay(dir),
+        ["reconcile-kuru", dir] => kuru::reconcile(dir).await,
         ["record-grvt", dir, args @ ..] => grvt::record(dir, args).await,
         ["replay-grvt", dir] => grvt::replay(dir),
         ["reconcile-grvt", dir] => grvt::reconcile(dir).await,

@@ -8,6 +8,7 @@ members = [
     "crates/variational",
     "crates/grvt",
     "crates/txflow",
+    "crates/kuru",
     "bins/node",
     "tools/capture",
     "tools/rust-comments",

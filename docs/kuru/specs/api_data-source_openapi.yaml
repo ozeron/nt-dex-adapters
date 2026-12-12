@@ -1,0 +1,147 @@
+openapi: 3.1.0
+info:
+  title: Kuru Data Source API
+  version: 1.0.0
+servers:
+  - url: https://api.mainnet.kuru.io
+    description: Monad mainnet (default)
+  - url: https://api.testnet.kuru.io
+    description: Monad testnet
+paths:
+  /api/v1/markets:
+    get:
+      operationId: listMarkets
+      summary: List markets
+      description: Returns only enabled markets, including when status is all.
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [active, paused, all] } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses: { '200': { description: Market catalog } }
+  /api/v1/markets/{marketAddress}:
+    get:
+      operationId: getMarket
+      summary: Get market
+      description: Returns an enabled market. Unknown or disabled markets return 404.
+      parameters:
+        - { name: marketAddress, in: path, required: true, schema: { type: string, example: '0x8121ee960066e4344a213f9ac7502395502aee7a' } }
+      responses: { '200': { description: Market details }, '404': { description: Unknown or disabled market } }
+  /api/v1/markets/{marketAddress}/trades:
+    get:
+      operationId: getMarketTrades
+      summary: Get market trades
+      parameters:
+        - { name: marketAddress, in: path, required: true, schema: { type: string, example: '0x8121ee960066e4344a213f9ac7502395502aee7a' } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: integer } }
+        - { name: to, in: query, schema: { type: integer } }
+      responses: { '200': { description: Finalized trades } }
+  /api/v1/markets/{marketAddress}/candles:
+    get:
+      operationId: getCandles
+      summary: Get candles
+      description: Missing buckets carry the preceding aggregate close into OHLC with zero volume. No candles are generated before the first known price or in the future. Synthetic buckets count toward countback.
+      parameters:
+        - { name: marketAddress, in: path, required: true, schema: { type: string, example: '0x8121ee960066e4344a213f9ac7502395502aee7a' } }
+        - { name: interval, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: integer } }
+        - { name: to, in: query, schema: { type: integer } }
+        - { name: countback, in: query, schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer } }
+      responses: { '200': { description: Candles } }
+  /api/v1/tokens:
+    get:
+      operationId: listTokens
+      summary: List tokens
+      parameters:
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses: { '200': { description: Token catalog } }
+  /api/v1/tokens/{tokenAddress}:
+    get:
+      operationId: getToken
+      summary: Get token
+      parameters:
+        - { name: tokenAddress, in: path, required: true, schema: { type: string, example: '0x754704bc059f8c67012fed69bc8a327a5aafb603' } }
+      responses: { '200': { description: Token details } }
+  /api/v1/users/by-address/{userAddress}:
+    get:
+      operationId: resolveUser
+      summary: Resolve user
+      parameters:
+        - { name: userAddress, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: User mapping } }
+  /api/v1/users/{userId}/orders:
+    get:
+      operationId: getUserOrders
+      summary: Get user orders
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: integer } }
+        - name: cloid
+          in: query
+          description: Optional creation client order ID. Returns matching orders including filled and cancelled orders; IDs may be reused. The oid parameter is not supported.
+          schema: { type: string, pattern: '^0[xX][0-9a-fA-F]{64}$' }
+      responses: { '200': { description: User orders } }
+  /api/v1/markets/{marketAddress}/orders:
+    get:
+      operationId: getMarketOrder
+      summary: Get a finalized order by market and order ID
+      parameters:
+        - { name: marketAddress, in: path, required: true, schema: { type: string } }
+        - name: oid
+          in: query
+          required: true
+          description: Unsigned decimal uint64 order ID. Includes open, filled and cancelled orders. Leading zeros are normalized.
+          schema: { type: string, pattern: '^[0-9]+$' }
+      responses:
+        '200': { description: 'Single order in data, including makerId; feedEpoch is null.' }
+        '400': { description: 'Missing, repeated or invalid query parameter or market address' }
+        '404': { description: No order with this market and order ID }
+  /api/v1/users/{userId}/balances:
+    get:
+      operationId: getUserBalances
+      summary: Get user balances
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: integer } }
+        - { name: tokenAddress, in: query, schema: { type: string } }
+      responses: { '200': { description: User balances } }
+  /api/v1/users/{userId}/trades:
+    get:
+      operationId: getUserTrades
+      summary: Get user trades
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: integer } }
+        - { name: marketAddress, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: integer } }
+        - { name: to, in: query, schema: { type: integer } }
+      responses: { '200': { description: User trades } }
+  /api/v1/users/{userId}/order-events:
+    get:
+      operationId: getOrderEvents
+      summary: Get order events
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: integer } }
+        - { name: marketAddress, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: integer } }
+        - { name: to, in: query, schema: { type: integer } }
+      responses: { '200': { description: Order events } }
+  /api/v1/users/{userId}/fee-tier:
+    get:
+      operationId: getUserFeeTier
+      summary: Get user fee tier
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: integer } }
+      responses: { '200': { description: Fee tier } }
+  /api/v1/users/{userId}/account-value-snapshots:
+    get:
+      operationId: getAccountValueSnapshots
+      summary: Get account value snapshots
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: integer } }
+        - { name: timeframe, in: query, schema: { type: string } }
+      responses: { '200': { description: Account value snapshots } }
