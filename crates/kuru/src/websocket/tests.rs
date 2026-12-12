@@ -1061,6 +1061,13 @@ async fn address_replacement_resets_market_state_but_preserves_book_sequences() 
     })?;
     let mut streams = Streams::default();
     streams.books.insert(old.id);
+    assert!(
+        streams
+            .detail_cursors
+            .entry(old.id)
+            .or_default()
+            .accept(EPOCH, 500, true)
+    );
     for channel in [Channel::Depth, Channel::Trades] {
         let mut state = State::new();
         state.address = Some(old.address);
@@ -1081,6 +1088,10 @@ async fn address_replacement_resets_market_state_but_preserves_book_sequences() 
         assert!(state.published.is_none());
         assert!(!state.seen.contains((8, 0)));
     }
+    assert!(
+        !streams.detail_cursors.contains_key(&old.id),
+        "the replacement market's level detail is not compared with the old market's cut"
+    );
     let id = *conn.ids.get(&(Channel::Depth, old.id)).context("id")?;
     conn.subs.get_mut(&id).context("sub")?.phase = Phase::Snapshot;
     let frame = encode::snapshot(

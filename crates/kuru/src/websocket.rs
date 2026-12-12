@@ -444,6 +444,7 @@ impl Feed {
             *state = State::new();
             state.sequencer = sequencer;
             streams.marks.remove(&key.1);
+            streams.detail_cursors.remove(&key.1);
         }
         state.address = Some(spec.address);
         if key.0 == Channel::Trades {
