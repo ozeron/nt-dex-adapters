@@ -1,0 +1,43 @@
+openapi: 3.1.0
+info:
+  title: Kuru Exchange Gateway API
+  version: 1.0.0
+servers:
+  - url: https://gateway.mainnet.kuru.io
+    description: Monad mainnet (default)
+  - url: https://gateway.testnet.kuru.io
+    description: Monad testnet
+paths:
+  /api/depth:
+    get:
+      operationId: getDepth
+      summary: Get L2 book
+      parameters:
+        - { name: symbol, in: query, required: true, schema: { type: string, example: WETHUSDC } }
+        - { name: levels, in: query, schema: { type: integer, default: 20 } }
+        - { name: state, in: query, schema: { type: string, default: finalized } }
+      responses: { '200': { description: L2 book } }
+  /api/bbo:
+    get:
+      operationId: getBbo
+      summary: Get best bid and offer
+      parameters:
+        - { name: symbol, in: query, required: true, schema: { type: string, example: WETHUSDC } }
+        - { name: state, in: query, schema: { type: string, default: finalized } }
+      responses: { '200': { description: Best bid and offer } }
+  /api/v1/users/{userId}/balances:
+    get:
+      operationId: getUserBalances
+      summary: Get user balances
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: integer } }
+        - { name: state, in: query, schema: { type: string, default: finalized } }
+      responses: { '200': { description: Projected balances } }
+  /api/v1/users/{userId}/orders:
+    get:
+      operationId: getUserOrders
+      summary: Get user orders
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: integer } }
+        - { name: state, in: query, schema: { type: string, default: finalized } }
+      responses: { '200': { description: Projected orders } }

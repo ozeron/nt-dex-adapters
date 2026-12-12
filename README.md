@@ -11,6 +11,7 @@ Out-of-tree Rust market-data clients for NautilusTrader perpetual futures. Aster
 | `crates/txflow` | TxFlow public perpetual BBO, sequenced 200-level books and top-ten depth, trades, mark/oracle prices, funding, instrument status and bars |
 | `crates/risex` | RISEx public full-depth books, derived quotes, trades, oracle mark/index prices, expected and settled funding, candles, open interest and maintenance status |
 | `crates/grvt` | GRVT public full-depth books, trades, quotes, mark/index prices, funding, klines and trade history |
+| `crates/kuru` | Kuru Spot V2 (Monad) public full-depth books, BBO quotes and trades over the binary gateway socket, plus REST markets, trade history and books. In development: [protocol notes](docs/kuru/README.md) |
 | `bins/node` | `nt-dex-node`: live recording, Parquet catalog import and inspection, and venue-specific replay |
 | `tools/capture` | `nt-dex-capture`: records raw public feed sessions to JSONL for fixtures and replay tests |
 | `scripts/gate.sh` | Check Rust comment placement, format, lint, test, and audit the workspace |
@@ -33,6 +34,9 @@ cargo run --release -p nt-dex-node -- record <dir> --minutes 5 BTCUSDT ETHUSDT  
 cargo run --release -p nt-dex-node -- record <dir> --all     # every trading instrument
 cargo run --release -p nt-dex-node -- record-ondo <dir> --seconds 60 --depth=full US500-USD.P
 cargo run --release -p nt-dex-node -- replay-ondo <dir>
+cargo run --release -p nt-dex-node -- record-kuru <dir> --minutes 10 --all
+cargo run --release -p nt-dex-node -- replay-kuru <dir>
+cargo run --release -p nt-dex-node -- reconcile-kuru <dir>
 cargo test -p nt-dex-aster --test integration live_client::  # data client against a mock venue on real sockets
 cargo run -p nt-dex-aster --example book_stress -- preflight 15   # compare L2 with a separate live top-20 stream
 cargo run -p nt-dex-aster --example book_stress -- recovery 10 1  # one round of live recovery checks, about 46 seconds
