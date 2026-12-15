@@ -13,6 +13,7 @@ Out-of-tree Rust market-data clients for NautilusTrader perpetual futures. Aster
 | `crates/risex` | RISEx public full-depth books, derived quotes, trades, oracle mark/index prices, expected and settled funding, candles, open interest and maintenance status |
 | `crates/grvt` | GRVT public full-depth books, trades, quotes, mark/index prices, funding, klines and trade history |
 | `crates/kuru` | Kuru Spot V2 (Monad) public full-depth books, BBO quotes and trades over the binary gateway socket, plus REST markets, trade history and books. In development: [protocol notes](docs/kuru/README.md) |
+| `crates/mosaiq` | [Experimental Mosaiq execution client](docs/mosaiq.md) for native Hyperliquid and Lighter perpetual instruments. Writes default off. Separate from the recorder. |
 | `bins/node` | `nt-dex-node`: live recording, Parquet catalog import and inspection, and venue-specific replay |
 | `tools/capture` | `nt-dex-capture`: records raw public feed sessions to JSONL for fixtures and replay tests |
 | `scripts/gate.sh` | Check Rust comment placement, format, lint, test, and audit the workspace |
