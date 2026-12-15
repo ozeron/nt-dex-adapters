@@ -3,8 +3,9 @@
 //! `Snapshots::new` requires every batch to replace the book. `Snapshots::changes` accepts
 //! changed-level batches (Add, Update, Delete) after a market's first snapshot, as
 //! `nt_dex_support::levels::ChangedLevels` publishes them, and checks the rebuilt book instead:
-//! a Clear only at the start of a batch, a batch Clear also flagged `F_SNAPSHOT`, no more levels
-//! per side than the recorded depth, and never crossed.
+//! a Clear only at the start of a batch, only Adds after a Clear, no `F_SNAPSHOT` on changed
+//! levels, no more levels per side than the recorded depth, and never crossed. Snapshot Adds
+//! are not required to carry `F_SNAPSHOT`, so catalogs written before changed levels replay.
 
 use crate::replay::{Expected, Replay};
 use anyhow::Context;
@@ -257,10 +258,18 @@ impl Snapshots {
         );
         if self.changes {
             anyhow::ensure!(
-                batch.deltas.iter().all(|row| {
-                    RecordFlag::F_SNAPSHOT.matches(row.flags) == replaces
-                        && !(replaces && row.action == BookAction::Update)
-                }),
+                if replaces {
+                    batch
+                        .deltas
+                        .iter()
+                        .skip(1)
+                        .all(|row| row.action == BookAction::Add)
+                } else {
+                    batch
+                        .deltas
+                        .iter()
+                        .all(|row| !RecordFlag::F_SNAPSHOT.matches(row.flags))
+                },
                 "mixed snapshot and changed levels for {id}"
             );
         }
@@ -380,6 +389,16 @@ mod tests {
                 .check(&batch(&[(Update, Buy, "10"), (Clear, Buy, "0")], false)?)
                 .is_err()
         );
+        let update_in_snapshot = batch(&[(Clear, Buy, "0"), (Update, Buy, "10")], true)?;
+        assert!(changes.check(&update_in_snapshot).is_err());
+        let mut unflagged = batch(
+            &[(Clear, Buy, "0"), (Add, Buy, "10"), (Add, Sell, "12")],
+            true,
+        )?;
+        for row in unflagged.deltas.iter_mut().skip(1) {
+            row.flags &= !nt_dex_aster::common::F_SNAPSHOT;
+        }
+        changes.check(&unflagged)?;
         changes.finish()
     }
 }

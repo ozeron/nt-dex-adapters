@@ -57,6 +57,12 @@ The socket sends an application ping every 15 seconds and reconnects on a missed
 
 Explicit instrument requests fetch fresh metadata. The stream's instrument grids come from its startup metadata, so restart the client to apply listing or increment changes. Bounded historical trade requests accept a single instrument, an optional inclusive time window, and a maximum of 32,000 returned rows or 32 cursor pages.
 
+### Changed levels
+
+Ondo resends each subscribed book about every 256 ms whether or not it changed. Since 2026-12-15 the connector publishes a full snapshot (Clear plus every level, `F_SNAPSHOT`) only for the first book on each connection and after each subscribe, limit change or resubscribe. Later books publish only the changed levels: Delete for a price that left the book, Update for a new size, Add for a new price, with `F_LAST` on the last row. An identical book publishes nothing. A full snapshot is also sent when a diff would not be smaller. Ondo depth has no venue sequence, so each valid book takes the next local sequence, increasing across reconnects. A rejected or over-budget book publishes nothing, and the next valid book is compared with the last one published. The shared logic is `ChangedLevels` in [levels.rs](../crates/support/src/levels.rs).
+
+Two recorders ran side by side for 5 minutes on 2026-12-15, the previous release and this one, with full depth for BTC, ETH, US500 and NVDA and 10 levels for BNB. The previous release wrote 731,867 book rows in 5,770 snapshots. Replaying those snapshots through `ChangedLevels` rebuilt the source book exactly after all 5,770 books and produced 61,447 rows (11.9x fewer), the same count the new recorder wrote. The new catalog showed no crossed states, and `replay-ondo` matched all 14,219 events. Older catalogs of full snapshots still pass the readback and replay checks.
+
 ### Production implementation evidence
 
 The release recorder loaded 84 instruments from production REST and recorded US500 and BTC on 2026-11-26. The 75-second run promoted eight trades, 57 quotes, and 579 L2 snapshots. Receipt-to-actor latency had a p95 bucket upper bound of 1,024 µs for each stream on this host. The p99 buckets were 1,024 µs for trades and quotes and 2,048 µs for depth. This measures local dispatch on a small holiday sample. It excludes venue publication time, network transit, and disk promotion.

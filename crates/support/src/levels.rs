@@ -10,8 +10,9 @@
 //! the last one returns `None`. A full snapshot (Clear plus every level, `F_SNAPSHOT`) is
 //! returned instead of a diff when nothing can be diffed safely:
 //! - the first book for an instrument, and the first after `reset` (reconnect or socket handover);
-//! - a new subscription token: the caller changes it on each subscribe or depth change, so a
-//!   resubscribe that never reached the venue still starts from a snapshot;
+//! - a new subscription token (any `Copy + Eq` value, `u64` by default): the caller changes it on
+//!   each subscribe or depth change, so a resubscribe that never reached the venue still starts
+//!   from a snapshot;
 //! - a sequence or `ts_event` that does not move forward, which would make the diff order
 //!   ambiguous (logged as a warning);
 //! - a price or size precision change, because levels of different precision cannot be matched
@@ -149,8 +150,8 @@ impl Resend {
 }
 
 #[derive(Debug)]
-struct Displayed {
-    subscription: u64,
+struct Displayed<K> {
+    subscription: K,
     sequence: u64,
     ts_event: UnixNanos,
     precision: Option<(u8, u8)>,
@@ -158,8 +159,8 @@ struct Displayed {
     asks: BTreeMap<Price, Quantity>,
 }
 
-impl Displayed {
-    fn read(batch: &OrderBookDeltas, subscription: u64) -> anyhow::Result<Self> {
+impl<K: Copy + Eq> Displayed<K> {
+    fn read(batch: &OrderBookDeltas, subscription: K) -> anyhow::Result<Self> {
         let id = batch.instrument_id;
         let (first, levels) = batch
             .deltas
@@ -297,12 +298,20 @@ impl Displayed {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct ChangedLevels {
-    books: HashMap<InstrumentId, Displayed>,
+#[derive(Debug)]
+pub struct ChangedLevels<K = u64> {
+    books: HashMap<InstrumentId, Displayed<K>>,
 }
 
-impl ChangedLevels {
+impl<K> Default for ChangedLevels<K> {
+    fn default() -> Self {
+        Self {
+            books: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Copy + Eq> ChangedLevels<K> {
     pub fn reset(&mut self) {
         self.books.clear();
     }
@@ -310,7 +319,7 @@ impl ChangedLevels {
     pub fn next(
         &mut self,
         snapshot: OrderBookDeltas,
-        subscription: u64,
+        subscription: K,
     ) -> anyhow::Result<Option<OrderBookDeltas>> {
         let id = snapshot.instrument_id;
         let next = Displayed::read(&snapshot, subscription)?;

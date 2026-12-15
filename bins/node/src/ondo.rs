@@ -202,7 +202,7 @@ fn verify_recording(
     let mut catalog = crate::open_catalog(catalog_dir);
     let depth = RecordingDepth::read(catalog_dir)?.context("missing recording depth manifest")?;
     depth.validate(ids)?;
-    let mut snapshots = Snapshots::new(depth.subscriptions());
+    let mut snapshots = Snapshots::changes(depth.subscriptions());
     let mut quote_coverage = HashSet::new();
     let (mut trades, mut quotes, mut books, mut rows) = (0_u64, 0_u64, 0_u64, 0_u64);
     crate::replay::definitions(&mut catalog, &ids.iter().copied().collect())?;
@@ -386,7 +386,7 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
     } else {
         replay.book_ids.iter().map(|&id| (id, 0)).collect()
     };
-    let total = crate::snapshot::replay(replay, Snapshots::new(depth))?;
+    let total = crate::snapshot::replay(replay, Snapshots::changes(depth))?;
     log::info!("Replayed and matched {total} Ondo events");
     Ok(())
 }
