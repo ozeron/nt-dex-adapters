@@ -1,5 +1,10 @@
-//! Subscription actor and validation for full L2 snapshots.
+//! Subscription actor and validation for L2 books published as full snapshots.
 //! Live receipt histograms are opt-in. Backtest callbacks compare borrowed rows with the catalog.
+//! `Snapshots::new` requires every batch to replace the book. `Snapshots::changes` accepts
+//! changed-level batches (Add, Update, Delete) after a market's first snapshot, as
+//! `nt_dex_support::levels::ChangedLevels` publishes them, and checks the rebuilt book instead:
+//! a Clear only at the start of a batch, a batch Clear also flagged `F_SNAPSHOT`, no more levels
+//! per side than the recorded depth, and never crossed.
 
 use crate::replay::{Expected, Replay};
 use anyhow::Context;
@@ -10,7 +15,7 @@ use nautilus_common::{
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::{DataRef, OrderBookDeltas, QuoteTick, TradeTick},
-    enums::{BookAction, BookType, OrderSide},
+    enums::{BookAction, BookType, RecordFlag},
     identifiers::{ClientId, InstrumentId},
     orderbook::OrderBook,
 };
@@ -125,16 +130,12 @@ impl Observer {
     }
 }
 
-pub(crate) fn replay(
-    mut replay: Replay,
-    depth: BTreeMap<InstrumentId, u16>,
-) -> anyhow::Result<usize> {
+pub(crate) fn replay(mut replay: Replay, mut snapshots: Snapshots) -> anyhow::Result<usize> {
     replay.engine.add_actor(Observer::new(
         replay.ids.clone(),
-        depth.clone(),
+        snapshots.limits.clone(),
         Mode::Verify(replay.expected.clone()),
     ))?;
-    let mut snapshots = Snapshots::new(depth);
     let total = replay.run(|book| snapshots.check(book))?;
     snapshots.finish()?;
     Ok(total)
@@ -213,6 +214,7 @@ impl DataActor for Observer {
 pub(crate) struct Snapshots {
     limits: BTreeMap<InstrumentId, u16>,
     books: HashMap<InstrumentId, OrderBook>,
+    changes: bool,
 }
 
 impl Snapshots {
@@ -220,6 +222,14 @@ impl Snapshots {
         Self {
             limits,
             books: HashMap::new(),
+            changes: false,
+        }
+    }
+
+    pub(crate) fn changes(limits: BTreeMap<InstrumentId, u16>) -> Self {
+        Self {
+            changes: true,
+            ..Self::new(limits)
         }
     }
 
@@ -229,25 +239,29 @@ impl Snapshots {
             .limits
             .get(&id)
             .with_context(|| format!("unrequested depth for {id}"))?;
+        let replaces = batch
+            .deltas
+            .first()
+            .is_some_and(|row| row.action == BookAction::Clear);
+        anyhow::ensure!(
+            replaces || (self.changes && self.books.contains_key(&id)),
+            "invalid snapshot boundary for {id}"
+        );
         anyhow::ensure!(
             batch
                 .deltas
-                .first()
-                .is_some_and(|row| row.action == BookAction::Clear),
-            "invalid snapshot boundary for {id}"
+                .iter()
+                .skip(1)
+                .all(|row| row.action != BookAction::Clear),
+            "Clear inside a book batch for {id}"
         );
-        if limit != 0 {
-            let (mut bids, mut asks) = (0_usize, 0_usize);
-            for row in &batch.deltas {
-                match row.order.side {
-                    Some(OrderSide::Buy) => bids = bids.saturating_add(1),
-                    Some(OrderSide::Sell) => asks = asks.saturating_add(1),
-                    None => {}
-                }
-            }
+        if self.changes {
             anyhow::ensure!(
-                bids <= usize::from(limit) && asks <= usize::from(limit),
-                "book exceeds recorded depth {limit} for {id}"
+                batch.deltas.iter().all(|row| {
+                    RecordFlag::F_SNAPSHOT.matches(row.flags) == replaces
+                        && !(replaces && row.action == BookAction::Update)
+                }),
+                "mixed snapshot and changed levels for {id}"
             );
         }
         let book = self
@@ -255,6 +269,13 @@ impl Snapshots {
             .entry(id)
             .or_insert_with(|| OrderBook::new(id, BookType::L2_MBP));
         book.apply_deltas(batch)?;
+        if limit != 0 {
+            anyhow::ensure!(
+                book.bids(None).count() <= usize::from(limit)
+                    && book.asks(None).count() <= usize::from(limit),
+                "book exceeds recorded depth {limit} for {id}"
+            );
+        }
         anyhow::ensure!(
             !matches!((book.best_bid_price(), book.best_ask_price()), (Some(bid), Some(ask)) if bid >= ask),
             "crossed snapshot for {id}"
@@ -268,5 +289,97 @@ impl Snapshots {
             "catalog is missing requested depth"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::{
+        data::{BookOrder, OrderBookDelta},
+        enums::OrderSide,
+        types::{Price, Quantity},
+    };
+
+    fn batch(
+        rows: &[(BookAction, OrderSide, &str)],
+        snapshot: bool,
+    ) -> anyhow::Result<OrderBookDeltas> {
+        let id: InstrumentId = "AAPL-USD.QFEX".parse()?;
+        let flag = if snapshot {
+            nt_dex_aster::common::F_SNAPSHOT
+        } else {
+            0
+        };
+        let mut deltas = Vec::new();
+        for (index, &(action, side, px)) in rows.iter().enumerate() {
+            let last = if index.saturating_add(1) == rows.len() {
+                crate::F_LAST
+            } else {
+                0
+            };
+            let mut row = if action == BookAction::Clear {
+                OrderBookDelta::clear(id, 1, 1.into(), 1.into())
+            } else {
+                let size = if action == BookAction::Delete {
+                    "0"
+                } else {
+                    "1"
+                };
+                OrderBookDelta::new_checked(
+                    id,
+                    action,
+                    BookOrder::new(side, Price::from(px), Quantity::from(size), 0),
+                    0,
+                    1,
+                    1.into(),
+                    1.into(),
+                )?
+            };
+            row.flags = flag | last;
+            deltas.push(row);
+        }
+        OrderBookDeltas::new_checked(id, deltas)
+    }
+
+    #[test]
+    fn changed_levels_are_checked_against_the_rebuilt_book() -> anyhow::Result<()> {
+        use BookAction::{Add, Clear, Delete, Update};
+        use OrderSide::{Buy, Sell};
+        let id: InstrumentId = "AAPL-USD.QFEX".parse()?;
+        let full = batch(
+            &[(Clear, Buy, "0"), (Add, Buy, "10"), (Add, Sell, "11")],
+            true,
+        )?;
+        let diff = batch(&[(Delete, Buy, "10"), (Add, Buy, "9")], false)?;
+        let mut strict = Snapshots::new(BTreeMap::from([(id, 1)]));
+        strict.check(&full)?;
+        assert!(strict.check(&diff).is_err());
+
+        let mut changes = Snapshots::changes(BTreeMap::from([(id, 1)]));
+        assert!(changes.check(&diff).is_err(), "changes before a snapshot");
+        changes.check(&full)?;
+        changes.check(&diff)?;
+        changes.check(&batch(&[(Update, Buy, "9")], false)?)?;
+        assert!(
+            changes.check(&batch(&[(Add, Buy, "8")], false)?).is_err(),
+            "deeper than recorded"
+        );
+        let mut changes = Snapshots::changes(BTreeMap::from([(id, 2)]));
+        changes.check(&full)?;
+        assert!(
+            changes.check(&batch(&[(Add, Sell, "9")], false)?).is_err(),
+            "crossed"
+        );
+        assert!(
+            changes.check(&batch(&[(Add, Buy, "9")], true)?).is_err(),
+            "snapshot flag without Clear"
+        );
+        assert!(
+            changes
+                .check(&batch(&[(Update, Buy, "10"), (Clear, Buy, "0")], false)?)
+                .is_err()
+        );
+        changes.finish()
     }
 }

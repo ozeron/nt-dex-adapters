@@ -1,6 +1,15 @@
 //! Nautilus lifecycle, fresh instrument requests, and live subscription demand.
+//! Each added demand gets a new generation, so the stream can tell a resubscribe from the
+//! subscription it replaced even when both changes reach it in one update.
 
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
+use std::{
+    collections::HashMap,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use anyhow::Context;
 use nautilus_common::{
@@ -33,13 +42,14 @@ use crate::{
     config::QfexDataClientConfig,
     http::QfexHttpClient,
     parse::{self, Channel, TickSpec},
-    websocket::{Demand, Stream},
+    websocket::{Demand, Stream, Want},
 };
 
 #[derive(Debug)]
 struct Session {
     candles: CandleSubscriptions,
     demand: watch::Sender<Demand>,
+    generations: AtomicU64,
     tasks: Tasks,
 }
 
@@ -91,7 +101,7 @@ impl QfexDataClient {
                 anyhow::ensure!(
                     desired
                         .get(&(kind, *id))
-                        .is_none_or(|active| *active == limit),
+                        .is_none_or(|active| active.limit == limit),
                     "Qfex book depth cannot change while subscribed for {id}"
                 );
             }
@@ -99,7 +109,10 @@ impl QfexDataClient {
         session.demand.send_if_modified(|current| {
             let before = current.len();
             for &id in ids {
-                current.entry((kind, id)).or_insert(limit);
+                current.entry((kind, id)).or_insert_with(|| Want {
+                    limit,
+                    generation: session.generations.fetch_add(1, Ordering::Relaxed),
+                });
             }
             before != current.len()
         });
@@ -256,6 +269,7 @@ impl DataClient for QfexDataClient {
         self.session = Some(Session {
             candles: CandleSubscriptions::default(),
             demand,
+            generations: AtomicU64::new(0),
             tasks: Tasks::new(cancel, get_runtime().spawn(task), None),
         });
         Ok(())

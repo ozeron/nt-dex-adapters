@@ -90,7 +90,7 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
     crate::record::run(&mut node, dir, duration, &quarantined).await?;
     let mut catalog = crate::open_catalog(dir);
     crate::replay::definitions(&mut catalog, &ids)?;
-    let mut snapshots = Snapshots::new(depth);
+    let mut snapshots = Snapshots::changes(depth);
     crate::replay::scan_catalog(&mut catalog, &[NautilusDataType::OrderBookDelta], |row| {
         let DataRef::BookDeltas(book) = row else {
             anyhow::bail!("unexpected QFEX catalog row");
@@ -112,7 +112,7 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
         replay.bars.clone(),
         Some(replay.expected.clone()),
     ))?;
-    let total = crate::snapshot::replay(replay, depth)?;
+    let total = crate::snapshot::replay(replay, Snapshots::changes(depth))?;
     log::info!("Replayed and matched {total} QFEX events");
     Ok(())
 }

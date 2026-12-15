@@ -386,7 +386,7 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
     } else {
         replay.book_ids.iter().map(|&id| (id, 0)).collect()
     };
-    let total = crate::snapshot::replay(replay, depth)?;
+    let total = crate::snapshot::replay(replay, Snapshots::new(depth))?;
     log::info!("Replayed and matched {total} Ondo events");
     Ok(())
 }
