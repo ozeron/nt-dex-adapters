@@ -11,6 +11,7 @@ pub struct RisexDataClientConfig {
     pub pong_timeout_secs: u64,
     pub markets_secs: u64,
     pub debug_frames: bool,
+    pub quarantined: nt_dex_support::quality::Quarantined,
 }
 
 impl Default for RisexDataClientConfig {
@@ -23,6 +24,7 @@ impl Default for RisexDataClientConfig {
             pong_timeout_secs: 5,
             markets_secs: 60,
             debug_frames: false,
+            quarantined: nt_dex_support::quality::Quarantined::default(),
         }
     }
 }

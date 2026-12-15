@@ -422,7 +422,7 @@ impl Stream {
             return Ok(Vec::new());
         }
         if frame.kind == Some("error") || frame.channel == Some("error") {
-            anyhow::bail!("TxFlow error frame: {text}");
+            anyhow::bail!("TxFlow error frame");
         }
         let (Some(channel), Some(data)) = (frame.channel, frame.data) else {
             return Ok(Vec::new());
@@ -435,8 +435,9 @@ impl Stream {
             _ => Ok(Vec::new()),
         };
         result.or_else(|error| {
-            self.config.quarantined.add();
-            log::warn!("{}", quarantined(channel, data.get(), &error));
+            if self.config.quarantined.add() {
+                log::warn!("{}", quarantined(channel, data.get(), &error));
+            }
             if self.config.debug_frames {
                 log::debug!("TxFlow quarantined raw: {text}");
             }
@@ -480,6 +481,7 @@ impl Stream {
                         depth.prev_seq,
                         depth.seq
                     );
+                    self.config.quarantined.reset();
                     book.last_seq = None;
                     session.resync.insert(depth.id);
                     return Ok(Vec::new());
@@ -551,8 +553,9 @@ impl Stream {
             let row: WireTrade = match serde_json::from_str(raw.get()) {
                 Ok(row) => row,
                 Err(error) => {
-                    self.config.quarantined.add();
-                    log::warn!("TxFlow trade quarantined: {error}");
+                    if self.config.quarantined.add() {
+                        log::warn!("TxFlow trade quarantined: {error}");
+                    }
                     continue;
                 }
             };
@@ -573,12 +576,13 @@ impl Stream {
             let tick = match row.tick(spec, received) {
                 Ok(tick) => tick,
                 Err(error) => {
-                    self.config.quarantined.add();
-                    log::warn!(
-                        "TxFlow trade {} for {} quarantined: {error:#}",
-                        row.tid,
-                        spec.id
-                    );
+                    if self.config.quarantined.add() {
+                        log::warn!(
+                            "TxFlow trade {} for {} quarantined: {error:#}",
+                            row.tid,
+                            spec.id
+                        );
+                    }
                     if self.config.debug_frames {
                         log::debug!("TxFlow quarantined trade: {row:?}");
                     }
@@ -609,8 +613,9 @@ impl Stream {
             let entry: WireCtx = match serde_json::from_str(raw.get()) {
                 Ok(entry) => entry,
                 Err(error) => {
-                    self.config.quarantined.add();
-                    log::warn!("Invalid TxFlow market context: {error}");
+                    if self.config.quarantined.add() {
+                        log::warn!("Invalid TxFlow market context: {error}");
+                    }
                     continue;
                 }
             };
@@ -625,8 +630,9 @@ impl Stream {
                 Ok(Some(data)) => out.push(data),
                 Ok(None) => {}
                 Err(error) => {
-                    self.config.quarantined.add();
-                    log::warn!("TxFlow context for {id} quarantined: {error:#}");
+                    if self.config.quarantined.add() {
+                        log::warn!("TxFlow context for {id} quarantined: {error:#}");
+                    }
                 }
             };
             if demand.contains_key(&(Channel::Mark, id)) {

@@ -41,10 +41,11 @@ use nautilus_model::{
     orderbook::OrderBook,
     types::{Currency, Price, Quantity, fixed::FIXED_PRECISION},
 };
+use nt_dex_support::levels::{price, price_decimal, size, size_or_zero};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::common::{instrument_id, millis, price, size, volume};
+use crate::common::{instrument_id, millis};
 
 pub const FUNDING_INTERVAL_MINS: u16 = 60;
 
@@ -248,13 +249,16 @@ fn ordered(
     for (side, rows) in [(OrderSide::Buy, &levels[0]), (OrderSide::Sell, &levels[1])] {
         let mut previous = None;
         for level in rows {
-            if zero_ok
-                && Decimal::from_str_exact(level.px)?.is_zero()
-                && Decimal::from_str_exact(level.sz)?.is_zero()
-            {
+            let px = Decimal::from_str_exact(level.px)?;
+            let qty = if zero_ok {
+                size_or_zero(level.sz, spec.lot)?
+            } else {
+                size(level.sz, spec.lot)?
+            };
+            if zero_ok && px.is_zero() && qty.is_zero() {
                 continue;
             }
-            let px = price(level.px, spec.tick)?;
+            let px = price_decimal(px, spec.tick)?;
             anyhow::ensure!(
                 previous.is_none_or(|old| if side == OrderSide::Buy {
                     px < old
@@ -265,11 +269,6 @@ fn ordered(
                 spec.id
             );
             previous = Some(px);
-            let qty = if zero_ok && Decimal::from_str_exact(level.sz)?.is_zero() {
-                Quantity::zero(spec.lot.precision)
-            } else {
-                size(level.sz, spec.lot)?
-            };
             let count = u32::try_from(level.n).context("TxFlow level count overflow")?;
             orders.push((BookOrder::new(side, px, qty, 0), count));
         }
@@ -691,7 +690,7 @@ pub fn bars(
             price(&row.h, spec.tick)?,
             price(&row.l, spec.tick)?,
             price(&row.c, spec.tick)?,
-            volume(&row.v, spec.lot)?,
+            size_or_zero(&row.v, spec.lot)?,
             event,
             received.unwrap_or(event),
         )?);

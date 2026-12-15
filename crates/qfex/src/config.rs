@@ -9,6 +9,7 @@ pub struct QfexDataClientConfig {
     pub pong_timeout_secs: u64,
     pub rotation_secs: Option<u64>,
     pub debug_frames: bool,
+    pub quarantined: nt_dex_support::quality::Quarantined,
 }
 
 impl Default for QfexDataClientConfig {
@@ -21,6 +22,7 @@ impl Default for QfexDataClientConfig {
             pong_timeout_secs: 2,
             rotation_secs: None,
             debug_frames: false,
+            quarantined: nt_dex_support::quality::Quarantined::default(),
         }
     }
 }

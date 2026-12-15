@@ -1,17 +1,35 @@
 //! QFEX public market data recording and catalog readback.
 
-pub(crate) mod reference;
+mod reference;
+
+use crate::{
+    replay::{Order, Replay},
+    snapshot::{Mode, Observer, Snapshots},
+};
 
 use anyhow::Context;
-use log::LevelFilter;
-use nautilus_common::{enums::Environment, logging::logger::LoggerConfig};
-use nautilus_live::node::LiveNode;
-use nautilus_model::{data::NautilusDataType, identifiers::TraderId, instruments::InstrumentAny};
+use nautilus_model::{
+    data::{DataRef, NautilusDataType},
+    instruments::InstrumentAny,
+};
 use nt_dex_qfex::{
     QFEX, config::QfexDataClientConfig, factories::QfexDataClientFactory, http::QfexHttpClient,
     instrument_id, parse::TickSpec,
 };
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
+
+const STREAMS: &[NautilusDataType] = &[
+    NautilusDataType::TradeTick,
+    NautilusDataType::QuoteTick,
+    NautilusDataType::OrderBookDelta,
+    NautilusDataType::MarkPriceUpdate,
+    NautilusDataType::IndexPriceUpdate,
+    NautilusDataType::FundingRateUpdate,
+    NautilusDataType::Bar,
+];
 
 pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
     let mut args = args.iter().copied();
@@ -45,35 +63,20 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
         ids.insert(instrument_id("US500-USD")?);
     }
     let dir = dir.trim_end_matches('/');
-    let staging = format!("{dir}.staging");
-    anyhow::ensure!(
-        !Path::new(&staging).exists(),
-        "staging directory already exists"
-    );
-    crate::ondo::fresh_directory(dir)?;
-    crate::ondo::fresh_directory(&staging)?;
-    let streaming = crate::record::streaming_config(dir, Duration::from_mins(15), &staging)?;
-    let logging = LoggerConfig {
-        stdout_level: if config.debug_frames {
-            LevelFilter::Debug
-        } else {
-            LevelFilter::Info
-        },
-        ..Default::default()
-    };
-    let mut node = LiveNode::builder(TraderId::from("QFEX-RECORDER-001"), Environment::Live)?
-        .with_logging(logging)
-        .with_delay_post_stop_secs(2)
-        .with_streaming_config(streaming)
-        .add_data_client(
-            Some(QFEX.to_owned()),
-            Box::new(QfexDataClientFactory),
-            Box::new(config),
-        )?
-        .build()?;
-    node.add_actor(crate::ondo::Observer::recording(
+    let streaming = crate::record::fresh_streaming(dir)?;
+    let quarantined = config.quarantined.clone();
+    let mut node = crate::record::node(
+        "QFEX-RECORDER-001",
+        streaming,
+        config.debug_frames,
+        Box::new(QfexDataClientFactory),
+        Box::new(config),
+    )?;
+    let depth = ids.iter().map(|&id| (id, 20)).collect::<BTreeMap<_, _>>();
+    node.add_actor(Observer::new(
         ids.iter().copied().collect(),
-        20,
+        depth.clone(),
+        Mode::Subscribe,
     ))?;
     let bars = ids
         .iter()
@@ -82,44 +85,35 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
     node.add_actor(reference::ReferenceFeeds::new(
         ids.iter().copied().collect(),
         bars,
+        None,
     ))?;
-    let handle = node.handle();
-    let stop = duration.map(|d| {
-        tokio::spawn(async move {
-            tokio::time::sleep(d).await;
-            handle.stop();
-        })
-    });
-    let result = node.run().await;
-    if let Some(stop) = stop {
-        stop.abort();
-    }
-    node.dispose();
-    result?;
-    anyhow::ensure!(
-        crate::record::staged_files(Path::new(&staging))?.is_empty(),
-        "unpromoted QFEX files"
-    );
-    verify_books(dir, ids)
+    crate::record::run(&mut node, dir, duration, &quarantined).await?;
+    let mut catalog = crate::open_catalog(dir);
+    crate::replay::definitions(&mut catalog, &ids)?;
+    let mut snapshots = Snapshots::new(depth);
+    crate::replay::scan_catalog(&mut catalog, &[NautilusDataType::OrderBookDelta], |row| {
+        let DataRef::BookDeltas(book) = row else {
+            anyhow::bail!("unexpected QFEX catalog row");
+        };
+        snapshots.check(book)
+    })?;
+    snapshots.finish()
 }
 
-fn verify_books(
-    dir: &str,
-    ids: BTreeSet<nautilus_model::identifiers::InstrumentId>,
-) -> anyhow::Result<()> {
-    let mut catalog = crate::open_catalog(dir);
-    for id in ids {
-        let symbol = id.to_string();
-        let first = catalog
-            .query_first_timestamp(&NautilusDataType::OrderBookDelta.into(), Some(&symbol))?
-            .with_context(|| format!("no QFEX book recorded for {id}"))?;
-        let books = catalog.order_book_deltas(
-            Some(vec![symbol]),
-            Some(first.into()),
-            Some(first.saturating_add(1).into()),
-        )?;
-        anyhow::ensure!(!books.is_empty(), "QFEX book readback failed for {id}");
-    }
+pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
+    let mut replay = Replay::open(dir, QFEX, STREAMS, Order::PerStream)?;
+    let depth = replay
+        .book_ids
+        .iter()
+        .map(|&id| (id, 20))
+        .collect::<BTreeMap<_, _>>();
+    replay.engine.add_actor(reference::ReferenceFeeds::new(
+        replay.ids.clone(),
+        replay.bars.clone(),
+        Some(replay.expected.clone()),
+    ))?;
+    let total = crate::snapshot::replay(replay, depth)?;
+    log::info!("Replayed and matched {total} QFEX events");
     Ok(())
 }
 

@@ -14,11 +14,12 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
+use crate::config::AsterDataClientConfig;
 use ahash::AHashMap;
 use nautilus_core::{UnixNanos, time::AtomicTime};
 use nautilus_network::{
@@ -29,6 +30,8 @@ use nautilus_network::{
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 const CONTROL_KEY: &str = "control";
@@ -36,7 +39,51 @@ const CONTROL_PERIOD: Duration = Duration::from_millis(300);
 const CONTROL_MESSAGE_BYTES: usize = 3_000;
 const HEARTBEAT_SECS: u64 = 20;
 
-pub(crate) type PoolFrame = (usize, UnixNanos, Message);
+pub(crate) type PoolFrame = (usize, UnixNanos, Instant, Message);
+
+struct Ingress {
+    queued: AtomicUsize,
+    limit: usize,
+    failed: AtomicBool,
+    cancel: CancellationToken,
+    losses: nt_dex_support::quality::Quarantined,
+}
+
+impl Ingress {
+    fn bytes(message: &Message) -> usize {
+        message
+            .as_bytes()
+            .len()
+            .saturating_add(size_of::<PoolFrame>())
+    }
+
+    fn admit(&self, message: &Message) -> bool {
+        if self.failed.load(Ordering::Acquire) {
+            self.losses.dropped();
+            return false;
+        }
+        let bytes = Self::bytes(message);
+        let previous = self.queued.fetch_add(bytes, Ordering::Relaxed);
+        if previous.saturating_add(bytes) <= self.limit {
+            return true;
+        }
+        self.queued.fetch_sub(bytes, Ordering::Relaxed);
+        self.losses.dropped();
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            log::error!(
+                "Aster ingress exceeded {} bytes, stopping session",
+                self.limit
+            );
+            self.cancel.cancel();
+        }
+        false
+    }
+
+    fn release(&self, message: &Message) {
+        self.queued
+            .fetch_sub(Self::bytes(message), Ordering::Relaxed);
+    }
+}
 
 #[derive(Deserialize)]
 struct ControlReply {
@@ -108,7 +155,7 @@ pub(crate) struct StreamPool {
     max_connections: usize,
     slots: Vec<Slot>,
     frames: UnboundedSender<PoolFrame>,
-    frame_bytes: Arc<AtomicUsize>,
+    ingress: Arc<Ingress>,
     clock: &'static AtomicTime,
     control_key: [Ustr; 1],
     next_request_id: u64,
@@ -117,19 +164,24 @@ pub(crate) struct StreamPool {
 
 impl StreamPool {
     pub(crate) fn new(
-        url: String,
-        max_streams: usize,
-        max_connections: usize,
+        config: &AsterDataClientConfig,
+        cancel: CancellationToken,
         frames: UnboundedSender<PoolFrame>,
         clock: &'static AtomicTime,
     ) -> Self {
         Self {
-            url,
-            max_streams,
-            max_connections,
+            url: format!("{}/stream", config.base_url_ws.trim_end_matches('/')),
+            max_streams: config.max_streams_per_connection,
+            max_connections: config.max_connections,
             slots: Vec::new(),
             frames,
-            frame_bytes: Arc::new(AtomicUsize::new(0)),
+            ingress: Arc::new(Ingress {
+                queued: AtomicUsize::default(),
+                limit: config.ingress_buffer_bytes,
+                failed: AtomicBool::default(),
+                cancel,
+                losses: config.quarantined.clone(),
+            }),
             clock,
             control_key: [Ustr::from(CONTROL_KEY)],
             next_request_id: 0,
@@ -152,15 +204,12 @@ impl StreamPool {
         self.slots.len()
     }
 
-    pub(crate) fn queued_frame_bytes(&self, count: usize) -> usize {
-        self.frame_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(count.saturating_mul(size_of::<PoolFrame>()))
+    pub(crate) fn queued_frame_bytes(&self) -> usize {
+        self.ingress.queued.load(Ordering::Relaxed)
     }
 
     pub(crate) fn frame_received(&self, message: &Message) {
-        self.frame_bytes
-            .fetch_sub(message.as_bytes().len(), Ordering::Relaxed);
+        self.ingress.release(message);
     }
 
     fn free(&self) -> usize {
@@ -173,7 +222,7 @@ impl StreamPool {
     pub(crate) async fn open_connection(&mut self) -> anyhow::Result<()> {
         let index = self.slots.len();
         let frames = self.frames.clone();
-        let frame_bytes = Arc::clone(&self.frame_bytes);
+        let ingress = Arc::clone(&self.ingress);
         let clock = self.clock;
         let reconnects = ReconnectEpoch::default();
         let counter = Arc::clone(&reconnects.received);
@@ -182,10 +231,10 @@ impl StreamPool {
                 counter.fetch_add(1, Ordering::AcqRel);
             }
             let received_at = clock.get_time_ns();
-            let bytes = message.as_bytes().len();
-            frame_bytes.fetch_add(bytes, Ordering::Relaxed);
-            if frames.send((index, received_at, message)).is_err() {
-                frame_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            if ingress.admit(&message)
+                && let Err(error) = frames.send((index, received_at, Instant::now(), message))
+            {
+                ingress.release(&error.0.3);
             }
         });
         let config = WebSocketConfig {
@@ -335,7 +384,7 @@ impl StreamPool {
 
     pub(crate) fn on_reply(&mut self, slot: usize, text: &str) -> Vec<String> {
         let Ok(reply) = serde_json::from_str::<ControlReply>(text) else {
-            log::warn!("Aster sent an unrecognised control frame: {text}");
+            log::warn!("Aster sent an unrecognised control frame on connection {slot}");
             return Vec::new();
         };
         let refused = reply.error.is_some() || reply.code.is_some();
@@ -343,7 +392,10 @@ impl StreamPool {
         if !refused {
             return Vec::new();
         }
-        log::error!("Aster refused a control request on connection {slot}: {text}");
+        log::error!(
+            "Aster refused a control request on connection {slot}, code={:?}",
+            reply.code
+        );
         let Some((owner, streams)) = request else {
             return Vec::new();
         };

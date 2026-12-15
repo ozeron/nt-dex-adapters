@@ -103,6 +103,22 @@ impl VariationalDataClient {
 
 #[async_trait::async_trait(?Send)]
 impl DataClient for VariationalDataClient {
+    nt_dex_support::unsupported_subscriptions!(
+        subscribe: SubscribeCustomData,
+        subscribe_instruments: SubscribeInstruments,
+        subscribe_instrument: SubscribeInstrument,
+        subscribe_book_deltas: SubscribeBookDeltas,
+        subscribe_book_depth: SubscribeBookDepth,
+        subscribe_quotes: SubscribeQuotes,
+        subscribe_trades: SubscribeTrades,
+        subscribe_index_prices: SubscribeIndexPrices,
+        subscribe_funding_rates: SubscribeFundingRates,
+        subscribe_bars: SubscribeBars,
+        subscribe_instrument_status: SubscribeInstrumentStatus,
+        subscribe_instrument_close: SubscribeInstrumentClose,
+        subscribe_option_greeks: SubscribeOptionGreeks,
+    );
+
     fn client_id(&self) -> ClientId {
         self.client_id
     }

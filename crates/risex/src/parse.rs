@@ -39,13 +39,14 @@ use nautilus_model::{
     orderbook::OrderBook,
     types::{Currency, Price, Quantity, fixed::FIXED_PRECISION},
 };
+use nt_dex_support::levels::{price_decimal as price, size_decimal as size};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 use ustr::Ustr;
 
-use crate::common::{decimal, from_wei, instrument_id, price, size, to_wei};
+use crate::common::{decimal, from_wei, instrument_id, to_wei};
 
 const LOG_BITS: u32 = 20;
 const TRADE_ID_LEN: usize = 36;
@@ -64,17 +65,15 @@ pub struct MarketSpec {
 impl MarketSpec {
     pub fn same_definition(&self, other: &Self) -> bool {
         self.same_grid(other)
-            && self.min_quantity == other.min_quantity
+            && nt_dex_support::instruments::same_size(self.min_quantity, other.min_quantity)
             && self.funding_minutes == other.funding_minutes
     }
 
     pub fn same_grid(&self, other: &Self) -> bool {
         self.id == other.id
             && self.market_id == other.market_id
-            && self.tick == other.tick
-            && self.tick.precision == other.tick.precision
-            && self.lot == other.lot
-            && self.lot.precision == other.lot.precision
+            && nt_dex_support::instruments::same_price(self.tick, other.tick)
+            && nt_dex_support::instruments::same_size(self.lot, other.lot)
     }
 }
 

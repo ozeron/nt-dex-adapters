@@ -3,7 +3,6 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
-    time::Duration,
 };
 
 use anyhow::Context;
@@ -13,22 +12,20 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            DataResponse, InstrumentResponse, InstrumentsResponse, RequestInstrument,
-            RequestInstruments, RequestTrades, SubscribeBookDeltas, SubscribeQuotes,
-            SubscribeTrades, TradesResponse, UnsubscribeBookDeltas, UnsubscribeQuotes,
-            UnsubscribeTrades,
+            DataResponse, RequestInstrument, RequestInstruments, RequestTrades,
+            SubscribeBookDeltas, SubscribeQuotes, SubscribeTrades, TradesResponse,
+            UnsubscribeBookDeltas, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
-use nautilus_core::{
-    UUID4, UnixNanos, datetime::datetime_to_unix_nanos, time::get_atomic_clock_realtime,
-};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::InstrumentAny,
 };
-use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use nt_dex_support::requests::{self, bounds, submit};
+use nt_dex_support::session::Tasks;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -42,15 +39,7 @@ use crate::{
 #[derive(Debug)]
 struct Session {
     demand: watch::Sender<Demand>,
-    cancel: CancellationToken,
-    task: JoinHandle<()>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        self.task.abort();
-    }
+    tasks: Tasks,
 }
 
 #[derive(Debug)]
@@ -79,7 +68,7 @@ impl OndoDataClient {
     fn session(&self) -> anyhow::Result<&Session> {
         self.session
             .as_ref()
-            .filter(|s| !s.task.is_finished() && !s.cancel.is_cancelled())
+            .filter(|s| s.tasks.running())
             .context("Ondo data client is disconnected")
     }
 
@@ -152,41 +141,28 @@ impl OndoDataClient {
         Ok(())
     }
 
-    fn response<F, Fut>(&self, run: F) -> anyhow::Result<()>
+    fn response<Fut>(
+        &self,
+        request_id: UUID4,
+        run: impl FnOnce(OndoHttpClient) -> Fut + Send + 'static,
+    ) -> anyhow::Result<()>
     where
-        F: FnOnce(OndoHttpClient) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<DataResponse>> + Send,
     {
-        let cancel = self.session()?.cancel.clone();
-        let http = self.http.clone();
-        let sender = self.sender.clone();
-        get_runtime().spawn(async move {
-            let response = tokio::select! {
-                () = cancel.cancelled() => return,
-                response = run(http) => response,
-            };
-            if cancel.is_cancelled() {
-                return;
-            }
-            match response {
-                Ok(response) => {
-                    if let Err(error) = sender.send(DataEvent::Response(response)) {
-                        log::warn!("could not send Ondo response: {error}");
-                    }
-                }
-                Err(error) => log::error!("Ondo data request failed: {error:#}"),
-            }
-        });
-        Ok(())
+        let cancel = self.session()?.tasks.cancel.clone();
+        submit(request_id, &self.sender, cancel, &self.http, run)
     }
 
     fn definitions(
         &self,
+        request_id: UUID4,
         response: impl FnOnce(Vec<InstrumentAny>, UnixNanos) -> anyhow::Result<DataResponse>
         + Send
         + 'static,
     ) -> anyhow::Result<()> {
-        self.response(|http| async move { response(http.instruments().await?, now()) })
+        self.response(request_id, |http| async move {
+            response(http.instruments().await?, now())
+        })
     }
 }
 
@@ -196,6 +172,20 @@ fn now() -> UnixNanos {
 
 #[async_trait::async_trait(?Send)]
 impl DataClient for OndoDataClient {
+    nt_dex_support::unsupported_subscriptions!(
+        subscribe: SubscribeCustomData,
+        subscribe_instruments: SubscribeInstruments,
+        subscribe_instrument: SubscribeInstrument,
+        subscribe_book_depth: SubscribeBookDepth,
+        subscribe_mark_prices: SubscribeMarkPrices,
+        subscribe_index_prices: SubscribeIndexPrices,
+        subscribe_funding_rates: SubscribeFundingRates,
+        subscribe_bars: SubscribeBars,
+        subscribe_instrument_status: SubscribeInstrumentStatus,
+        subscribe_instrument_close: SubscribeInstrumentClose,
+        subscribe_option_greeks: SubscribeOptionGreeks,
+    );
+
     fn client_id(&self) -> ClientId {
         self.client_id
     }
@@ -210,7 +200,7 @@ impl DataClient for OndoDataClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(session) = &self.session {
-            session.cancel.cancel();
+            session.tasks.cancel.cancel();
         }
         self.specs.clear();
         Ok(())
@@ -263,18 +253,15 @@ impl DataClient for OndoDataClient {
         self.specs = specs.into_values().map(|spec| (spec.id, spec)).collect();
         self.session = Some(Session {
             demand,
-            cancel,
-            task: get_runtime().spawn(task),
+            tasks: Tasks::new(cancel, get_runtime().spawn(task), None),
         });
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.stop()?;
-        if let Some(mut session) = self.session.take()
-            && let Ok(join) = timeout(Duration::from_secs(2), &mut session.task).await
-        {
-            join?;
+        if let Some(session) = self.session.take() {
+            session.tasks.shutdown().await?;
         }
         Ok(())
     }
@@ -296,10 +283,7 @@ impl DataClient for OndoDataClient {
     }
 
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            cmd.book_type == BookType::L2_MBP,
-            "Ondo depth requires L2 MBP"
-        );
+        nt_dex_support::subscriptions::require_l2(cmd.book_type)?;
         let limit = cmd
             .depth
             .map_or(usize::from(self.config.book_depth), NonZeroUsize::get);
@@ -319,40 +303,17 @@ impl DataClient for OndoDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        let client = request.client_id.unwrap_or(self.client_id);
-        self.definitions(move |instruments, received| {
-            Ok(DataResponse::Instruments(InstrumentsResponse::new(
-                request.request_id,
-                client,
-                venue(),
-                instruments,
-                datetime_to_unix_nanos(request.start),
-                datetime_to_unix_nanos(request.end),
-                received,
-                request.params,
-            )))
-        })
+        self.definitions(
+            request.request_id,
+            requests::instruments(request, self.client_id, venue())?,
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
-        let id = request.single_instrument_id()?;
-        let client = request.client_id.unwrap_or(self.client_id);
-        self.definitions(move |instruments, received| {
-            let instrument = instruments
-                .into_iter()
-                .find(|item| item.id() == id)
-                .with_context(|| format!("unknown Ondo instrument {id}"))?;
-            Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                request.request_id,
-                client,
-                id,
-                instrument,
-                datetime_to_unix_nanos(request.start),
-                datetime_to_unix_nanos(request.end),
-                received,
-                request.params,
-            ))))
-        })
+        self.definitions(
+            request.request_id,
+            requests::instrument(request, self.client_id)?,
+        )
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
@@ -363,15 +324,10 @@ impl DataClient for OndoDataClient {
             .copied()
             .with_context(|| format!("unknown Ondo instrument {id}"))?;
         let client = request.client_id.unwrap_or(self.client_id);
-        let start = datetime_to_unix_nanos(request.start);
-        let end = datetime_to_unix_nanos(request.end);
-        anyhow::ensure!(
-            !matches!((start, end), (Some(a), Some(b)) if a > b),
-            "invalid Ondo trade window"
-        );
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request.limit.map_or(1000, NonZeroUsize::get);
         anyhow::ensure!(limit <= 32_000, "Ondo trade request exceeds 32,000 rows");
-        self.response(move |http| async move {
+        self.response(request.request_id, move |http| async move {
             let trades = http.history(spec, start, end, limit).await?;
             Ok(DataResponse::Trades(TradesResponse::new(
                 request.request_id,

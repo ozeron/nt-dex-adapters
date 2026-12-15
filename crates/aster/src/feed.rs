@@ -94,13 +94,18 @@ fn track_trade_id(
     symbol: &str,
     what: &str,
     missed: &mut u64,
+    losses: &nt_dex_support::quality::Quarantined,
 ) -> bool {
     match *last {
         Some(previous) if id <= previous => return false,
         Some(previous) if id > previous.saturating_add(1) => {
             let gap = id.saturating_sub(previous).saturating_sub(1);
             *missed = missed.saturating_add(gap);
-            log::warn!("Aster missed {gap} {what} for {symbol} between ids {previous} and {id}");
+            if losses.gap() {
+                log::warn!(
+                    "Aster missed {gap} {what} for {symbol} between ids {previous} and {id}"
+                );
+            }
         }
         _ => {}
     }
@@ -124,6 +129,7 @@ pub struct AsterFeed {
     buffer_limits: BookBufferLimits,
     buffered_depth_bytes: usize,
     missed_trades: u64,
+    pub(crate) losses: nt_dex_support::quality::Quarantined,
 }
 
 impl AsterFeed {
@@ -339,6 +345,7 @@ impl AsterFeed {
                     trade.symbol,
                     "trades",
                     &mut self.missed_trades,
+                    &self.losses,
                 ) {
                     out.push(FeedEvent::Data(Data::Trade(tick)));
                 }
@@ -353,6 +360,7 @@ impl AsterFeed {
                     trade.symbol,
                     "aggregate trades",
                     &mut self.missed_trades,
+                    &self.losses,
                 ) {
                     out.push(FeedEvent::Data(Data::Trade(tick)));
                 }
@@ -373,12 +381,13 @@ impl AsterFeed {
                 for result in parts.into_results() {
                     match result {
                         Ok(data) => out.push(FeedEvent::Data(data)),
-                        Err(error) => {
+                        Err(error) if self.losses.add() => {
                             log::warn!(
                                 "Aster {} markPrice field dropped: {error:#}",
                                 message.symbol
                             );
                         }
+                        Err(_) => {}
                     }
                 }
             }

@@ -5,10 +5,7 @@
 //! integer wei with 18 decimals.
 
 use anyhow::Context;
-use nautilus_model::{
-    identifiers::{InstrumentId, Symbol, Venue},
-    types::{Price, Quantity},
-};
+use nautilus_model::identifiers::{InstrumentId, Symbol, Venue};
 use rust_decimal::Decimal;
 
 pub const RISEX: &str = "RISEX";
@@ -32,29 +29,6 @@ pub fn instrument_id(base: &str) -> anyhow::Result<InstrumentId> {
 
 pub(crate) fn decimal(value: &str) -> anyhow::Result<Decimal> {
     Decimal::from_str_exact(value).with_context(|| format!("invalid RISEx decimal {value:?}"))
-}
-
-fn on_grid(value: Decimal, step: Decimal) -> bool {
-    !step.is_zero()
-        && value
-            .checked_rem(step)
-            .is_some_and(|remainder| remainder.is_zero())
-}
-
-pub(crate) fn price(value: Decimal, tick: Price) -> anyhow::Result<Price> {
-    anyhow::ensure!(
-        value.is_sign_positive() && !value.is_zero() && on_grid(value, tick.as_decimal()),
-        "price {value} is off RISEx tick {tick}"
-    );
-    Price::from_decimal_dp(value, tick.precision).context("invalid RISEx price")
-}
-
-pub(crate) fn size(value: Decimal, lot: Quantity) -> anyhow::Result<Quantity> {
-    anyhow::ensure!(
-        value.is_sign_positive() && !value.is_zero() && on_grid(value, lot.as_decimal()),
-        "size {value} is off RISEx step {lot}"
-    );
-    Quantity::from_decimal_dp(value, lot.precision).context("invalid RISEx quantity")
 }
 
 pub(crate) fn from_wei(value: &str) -> anyhow::Result<Decimal> {
@@ -85,6 +59,8 @@ pub(crate) fn to_wei(value: Decimal) -> anyhow::Result<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nautilus_model::types::Price;
+    use nt_dex_support::levels::price_decimal as price;
 
     #[test]
     fn wei_round_trip_is_exact() -> anyhow::Result<()> {

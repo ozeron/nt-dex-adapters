@@ -24,7 +24,7 @@
 //!   resubscription, and fails on crossed books, updates before a snapshot, or sequences that do
 //!   not increase. A resubscription snapshot may repeat the last sequence when nothing changed.
 //! - `replay-grvt` requires `grvt-evidence.json` and applies `verify` to the catalog. It then
-//!   replays the catalog through a streaming backtest in `REPLAY_WINDOW_NS` windows of `ts_init`
+//!   replays the catalog through a streaming backtest in `WINDOW_NS` windows of `ts_init`
 //!   (a book batch shares one `ts_init`, so no window splits one), so memory is bounded by a
 //!   window rather than the recording. The recorder actor and its bus taps count what the
 //!   backtest delivers, and that must `verify` against the evidence too.
@@ -46,16 +46,10 @@ use std::{
     time::Duration,
 };
 
+use crate::replay::{CHUNK_ROWS, WINDOW_NS};
 use anyhow::Context;
-use log::LevelFilter;
-use nautilus_backtest::{
-    config::{BacktestEngineConfig, SimulatedVenueConfig},
-    engine::BacktestEngine,
-};
 use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
-    enums::Environment,
-    logging::logger::LoggerConfig,
     msgbus::{
         MStr, TypedHandler, subscribe_book_deltas, subscribe_funding_rates, subscribe_index_prices,
         subscribe_mark_prices, subscribe_quotes, subscribe_trades, unsubscribe_book_deltas,
@@ -65,18 +59,14 @@ use nautilus_common::{
     nautilus_actor,
 };
 use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_MINUTE};
-use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
-use nautilus_live::node::LiveNode;
 use nautilus_model::{
     data::{
         Data, DataBatch, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, NautilusDataType,
         OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
     },
-    enums::{AccountType, AggressorSide, BookAction, BookType, OmsType, OrderSide},
-    identifiers::{ActorId, ClientId, InstrumentId, TraderId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    enums::{AggressorSide, BookAction, BookType, OrderSide},
+    identifiers::{ActorId, ClientId, InstrumentId},
     orderbook::OrderBook,
-    types::{Currency, Money},
 };
 use nautilus_persistence::{
     backend::parquet::catalog::ParquetDataCatalog,
@@ -94,8 +84,6 @@ const EVIDENCE: &str = "grvt-evidence.json";
 const FAILED_EVIDENCE: &str = "grvt-evidence.failed.json";
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
-const SCAN_CHUNK_ROWS: usize = 10_000;
-const REPLAY_WINDOW_NS: u64 = 15 * NANOSECONDS_IN_MINUTE;
 const RECONCILE_CONCURRENCY: usize = 3;
 const REQUIRED: [Stream; 5] = [
     Stream::Books,
@@ -714,13 +702,13 @@ fn verify_catalog(
     evidence: &Evidence,
     keep_trades: bool,
 ) -> anyhow::Result<Vec<TradeTick>> {
-    let catalog = scan(dir, SCAN_CHUNK_ROWS, keep_trades)?;
+    let catalog = scan(dir, CHUNK_ROWS, keep_trades)?;
     verify(evidence, &catalog.counts)?;
     Ok(catalog.trades)
 }
 
-fn finish_recording(dir: &str, evidence: &Evidence) -> anyhow::Result<()> {
-    let result = verify_catalog(dir, evidence, false);
+fn finish_recording(dir: &str, evidence: &Evidence, run: anyhow::Result<()>) -> anyhow::Result<()> {
+    let result = run.and_then(|()| verify_catalog(dir, evidence, false));
     let name = if result.is_ok() {
         EVIDENCE
     } else {
@@ -766,67 +754,34 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
         }
     }
     let dir = dir.trim_end_matches('/');
-    let staging = format!("{dir}.staging");
-    anyhow::ensure!(
-        !Path::new(&staging).exists(),
-        "staging directory already exists"
-    );
-    crate::ondo::fresh_directory(dir)?;
-    crate::ondo::fresh_directory(&staging)?;
-    let streaming = crate::record::streaming_config(dir, Duration::from_mins(15), &staging)?;
-    let logging = LoggerConfig {
-        stdout_level: if config.debug_frames {
-            LevelFilter::Debug
-        } else {
-            LevelFilter::Info
-        },
-        ..Default::default()
-    };
-    let mut node = LiveNode::builder(TraderId::from("GRVT-RECORDER-001"), Environment::Live)?
-        .with_logging(logging)
-        .with_delay_post_stop_secs(2)
-        .with_streaming_config(streaming)
-        .add_data_client(
-            Some(GRVT.to_owned()),
-            Box::new(GrvtDataClientFactory),
-            Box::new(config),
-        )?
-        .build()?;
+    let streaming = crate::record::fresh_streaming(dir)?;
+    let quarantined = config.quarantined.clone();
+    let mut node = crate::record::node(
+        "GRVT-RECORDER-001",
+        streaming,
+        config.debug_frames,
+        Box::new(GrvtDataClientFactory),
+        Box::new(config),
+    )?;
     let live = Arc::new(Mutex::new(BTreeMap::new()));
     node.add_actor(Recorder::new(
         ids.iter().copied().collect(),
         Arc::clone(&live),
     ))?;
-    let handle = node.handle();
-    let stop = duration.map(|d| {
-        tokio::spawn(async move {
-            tokio::time::sleep(d).await;
-            handle.stop();
-        })
-    });
-    let result = node.run().await;
-    if let Some(stop) = stop {
-        stop.abort();
-    }
-    node.dispose();
-    result?;
-    anyhow::ensure!(
-        crate::record::staged_files(Path::new(&staging))?.is_empty(),
-        "unpromoted GRVT files"
-    );
+    let run = crate::record::run(&mut node, dir, duration, &quarantined).await;
     let mut evidence = Evidence::new(ids);
     evidence.counts = live
         .lock()
         .map_err(|_| anyhow::anyhow!("GRVT evidence lock poisoned"))?
         .clone();
-    finish_recording(dir, &evidence)
+    finish_recording(dir, &evidence, run)
 }
 
 type Span = (UnixNanos, UnixNanos);
 
 fn verify_replay(dir: &str) -> anyhow::Result<(Evidence, Span)> {
     let evidence = Evidence::read(dir)?;
-    let scanned = scan(dir, SCAN_CHUNK_ROWS, false)?;
+    let scanned = scan(dir, CHUNK_ROWS, false)?;
     verify(&evidence, &scanned.counts)?;
     Ok((evidence, scanned.span.context("empty GRVT catalog")?))
 }
@@ -848,7 +803,7 @@ fn window(
         let mut query = CatalogQuery::new(data_type.clone());
         query.start = Some(from);
         query.end = Some(to);
-        let mut session = catalog.query_batch_session(&query, Some(SCAN_CHUNK_ROWS))?;
+        let mut session = catalog.query_batch_session(&query, Some(CHUNK_ROWS))?;
         while let Some(chunk) = session.next_batch()? {
             match chunk {
                 DataBatch::Trade(rows) => data.extend(rows.iter().copied().map(Data::Trade)),
@@ -877,38 +832,11 @@ fn window(
     Ok(data)
 }
 
-fn replay_engine(instruments: &[InstrumentAny]) -> anyhow::Result<BacktestEngine> {
-    let mut engine = BacktestEngine::new(BacktestEngineConfig::builder().build())?;
-    engine.add_venue(
-        SimulatedVenueConfig::builder()
-            .venue(Venue::new(GRVT))
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L2_MBP)
-            .starting_balances(vec![Money::new(1_000_000.0, Currency::USD())])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .trade_execution(false)
-            .build()?,
-    )?;
-    for instrument in instruments {
-        engine.add_instrument(instrument)?;
-    }
-    Ok(engine)
-}
-
 pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
     let (evidence, (first, last)) = verify_replay(dir)?;
     let mut catalog = crate::open_catalog(dir);
-    let instruments: Vec<_> = catalog
-        .query_instruments(None)?
-        .into_iter()
-        .filter(|item| evidence.instruments.contains(&item.id()))
-        .collect();
-    anyhow::ensure!(
-        instruments.len() == evidence.instruments.len(),
-        "missing GRVT instrument definitions"
-    );
-    let mut engine = replay_engine(&instruments)?;
+    let instruments = crate::replay::definitions(&mut catalog, &evidence.instruments)?;
+    let mut engine = crate::replay::engine(GRVT, BookType::L2_MBP, &instruments)?;
     let delivered = Live::default();
     engine.add_actor(Recorder::new(
         evidence.instruments.iter().copied().collect(),
@@ -917,7 +845,7 @@ pub(crate) fn replay(dir: &str) -> anyhow::Result<()> {
     let mut books = HashMap::new();
     let mut from = first.as_u64();
     while from <= last.as_u64() {
-        let to = from.saturating_add(REPLAY_WINDOW_NS - 1).min(last.as_u64());
+        let to = from.saturating_add(WINDOW_NS - 1).min(last.as_u64());
         let data = window(&mut catalog, (from.into(), to.into()), &mut books)?;
         if !data.is_empty() {
             engine.add_data(data, None, true, true)?;
@@ -1419,7 +1347,7 @@ mod tests {
         Fixture::write(stored, &dir)?;
         let mut evidence = Evidence::new(ids(requested)?);
         evidence.counts = Fixture::live(live)?;
-        let result = finish_recording(&dir, &evidence);
+        let result = finish_recording(&dir, &evidence, Ok(()));
         Ok(Recording {
             _root: root,
             dir,
@@ -1435,6 +1363,27 @@ mod tests {
     }
 
     #[test]
+    fn quarantined_recording_never_writes_success_evidence() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().to_str().context("catalog path")?;
+        let fixtures = both()?;
+        Fixture::write(&fixtures, dir)?;
+        let mut evidence = Evidence::new(ids(&["BTC_USDT_Perp", "ETH_USDT_Perp"])?);
+        evidence.counts = Fixture::live(&fixtures)?;
+        let quarantine = nt_dex_support::quality::Quarantined::default();
+        quarantine.add();
+        let run = crate::record::nothing_quarantined(GRVT, &quarantine);
+        let error = finish_recording(dir, &evidence, run)
+            .err()
+            .context("quarantine passed")?;
+        assert!(error.to_string().contains("quarantined"));
+        assert!(!temp.path().join(EVIDENCE).exists());
+        assert!(temp.path().join(FAILED_EVIDENCE).exists());
+        assert!(verify_replay(dir).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn complete_recording_writes_evidence_that_replay_accepts() -> anyhow::Result<()> {
         let fixtures = both()?;
         let recording = record(&["BTC_USDT_Perp", "ETH_USDT_Perp"], &fixtures, &fixtures)?;
@@ -1443,7 +1392,7 @@ mod tests {
         assert!(dir.join(EVIDENCE).exists());
         assert!(!dir.join(FAILED_EVIDENCE).exists());
         verify_replay(&recording.dir)?;
-        let counts = scan(&recording.dir, SCAN_CHUNK_ROWS, false)?.counts;
+        let counts = scan(&recording.dir, CHUNK_ROWS, false)?.counts;
         assert_eq!(counts, Fixture::live(&fixtures)?);
         assert_eq!(
             counts,

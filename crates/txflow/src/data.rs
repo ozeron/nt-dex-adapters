@@ -1,3 +1,5 @@
+//! The socket and REST poller are polled by a single task. Stamping and sending are synchronous,
+//! so a second producer cannot publish between the two operations.
 //! Nautilus lifecycle, requests and live subscription demand. Stream demand goes to the
 //! WebSocket task; instrument status and bars go to the REST poller. `l2BookDepth` is fixed at
 //! 200 levels per side by the venue, so book deltas accept no depth or 200 only.
@@ -27,10 +29,9 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            BarsResponse, BookResponse, DataRequestFailed, DataResponse, InstrumentResponse,
-            InstrumentsResponse, RequestBars, RequestBookSnapshot, RequestInstrument,
-            RequestInstruments, RequestTrades, SubscribeBars, SubscribeBookDeltas,
-            SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices,
+            BarsResponse, BookResponse, DataResponse, RequestBars, RequestBookSnapshot,
+            RequestInstrument, RequestInstruments, RequestTrades, SubscribeBars,
+            SubscribeBookDeltas, SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices,
             SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
             TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
             UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrumentStatus,
@@ -38,16 +39,15 @@ use nautilus_common::{
         },
     },
 };
-use nautilus_core::{
-    UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
-};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::{BarType, DEPTH10_LEN, TradeTick},
-    enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::InstrumentAny,
 };
-use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use nt_dex_support::requests::{self, bounds, submit};
+use nt_dex_support::session::Tasks;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -65,17 +65,7 @@ const DEFAULT_BARS: usize = 1_000;
 #[derive(Debug)]
 struct Session {
     connected: Arc<AtomicBool>,
-    cancel: CancellationToken,
-    task: JoinHandle<()>,
-    poller: JoinHandle<()>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        self.task.abort();
-        self.poller.abort();
-    }
+    tasks: Tasks,
 }
 
 #[derive(Debug)]
@@ -111,7 +101,7 @@ impl TxflowDataClient {
     fn session(&self) -> anyhow::Result<&Session> {
         self.session
             .as_ref()
-            .filter(|s| !s.task.is_finished() && !s.cancel.is_cancelled())
+            .filter(|s| s.tasks.running())
             .context("TxFlow data client is disconnected")
     }
 
@@ -163,33 +153,16 @@ impl TxflowDataClient {
         Ok(())
     }
 
-    fn response<F, Fut>(&self, request_id: UUID4, run: F) -> anyhow::Result<()>
+    fn response<Fut>(
+        &self,
+        request_id: UUID4,
+        run: impl FnOnce(TxflowHttpClient) -> Fut + Send + 'static,
+    ) -> anyhow::Result<()>
     where
-        F: FnOnce(TxflowHttpClient) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<DataResponse>> + Send,
     {
-        let cancel = self.session()?.cancel.clone();
-        let http = self.http.clone();
-        let sender = self.sender.clone();
-        get_runtime().spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(anyhow::anyhow!("TxFlow session disconnected")),
-                result = run(http) => result,
-            };
-            let event = match result {
-                Ok(response) => DataEvent::Response(response),
-                Err(error) => DataEvent::RequestFailed(DataRequestFailed {
-                    request_id,
-                    reason: format!("{error:#}"),
-                    response: None,
-                }),
-            };
-            if let Err(error) = sender.send(event) {
-                log::warn!("could not deliver TxFlow request {request_id}: {error}");
-            }
-        });
-        Ok(())
+        let cancel = self.session()?.tasks.cancel.clone();
+        submit(request_id, &self.sender, cancel, &self.http, run)
     }
 
     fn definitions(
@@ -205,7 +178,7 @@ impl TxflowDataClient {
             "TxFlow perpMeta serves current definitions only; historical instrument requests are unsupported"
         );
         let specs = self.specs.clone();
-        let cancel = self.session()?.cancel.clone();
+        let cancel = self.session()?.tasks.cancel.clone();
         self.response(request_id, move |http| async move {
             let (definitions, fresh) = http.instruments().await?;
             if !session_specs_match(&specs, &fresh) {
@@ -223,22 +196,16 @@ fn session_specs_match(current: &HashMap<InstrumentId, TickSpec>, fresh: &[TickS
     fresh.len() == current.len()
         && fresh.iter().all(|spec| {
             current.get(&spec.id).is_some_and(|known| {
-                known == spec
-                    && known.tick.precision == spec.tick.precision
-                    && known.lot.precision == spec.lot.precision
+                known.id == spec.id
+                    && known.index == spec.index
+                    && nt_dex_support::instruments::same_price(known.tick, spec.tick)
+                    && nt_dex_support::instruments::same_size(known.lot, spec.lot)
             })
         })
 }
 
 fn now() -> UnixNanos {
     get_atomic_clock_realtime().get_time_ns()
-}
-
-fn ordered(start: Option<UnixNanos>, end: Option<UnixNanos>) -> anyhow::Result<()> {
-    if let (Some(start), Some(end)) = (start, end) {
-        anyhow::ensure!(start <= end, "TxFlow request ends before it starts");
-    }
-    Ok(())
 }
 
 fn reaches_back(
@@ -275,6 +242,14 @@ fn keep<T>(mut rows: Vec<T>, limit: Option<usize>, from_start: bool) -> Vec<T> {
 
 #[async_trait::async_trait(?Send)]
 impl DataClient for TxflowDataClient {
+    nt_dex_support::unsupported_subscriptions!(
+        subscribe: SubscribeCustomData,
+        subscribe_instruments: SubscribeInstruments,
+        subscribe_instrument: SubscribeInstrument,
+        subscribe_instrument_close: SubscribeInstrumentClose,
+        subscribe_option_greeks: SubscribeOptionGreeks,
+    );
+
     fn client_id(&self) -> ClientId {
         self.client_id
     }
@@ -289,7 +264,7 @@ impl DataClient for TxflowDataClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(session) = &self.session {
-            session.cancel.cancel();
+            session.tasks.cancel.cancel();
         }
         self.specs = Arc::default();
         Ok(())
@@ -364,6 +339,7 @@ impl DataClient for TxflowDataClient {
             specs: specs.iter().map(|spec| (spec.id, *spec)).collect(),
             sender: self.sender.clone(),
             status_every: Duration::from_secs(self.config.instrument_status_poll_secs),
+            losses: self.config.quarantined.clone(),
             stamps,
         };
         let task = stream.connect_and_run(self.demand.subscribe()).await?;
@@ -386,21 +362,24 @@ impl DataClient for TxflowDataClient {
             .map(|spec| (spec.id, spec))
             .collect::<HashMap<_, _>>()
             .into();
+        let polling = poller.run(self.polls.subscribe(), cancel.clone());
+        let publisher = get_runtime().spawn(async move {
+            tokio::select! {
+                () = task => {}
+                () = polling => {}
+            }
+        });
         self.session = Some(Session {
             connected,
-            task: get_runtime().spawn(task),
-            poller: get_runtime().spawn(poller.run(self.polls.subscribe(), cancel.clone())),
-            cancel,
+            tasks: Tasks::new(cancel, publisher, None),
         });
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.stop()?;
-        if let Some(mut session) = self.session.take()
-            && let Ok(join) = timeout(Duration::from_secs(2), &mut session.task).await
-        {
-            join?;
+        if let Some(session) = self.session.take() {
+            session.tasks.shutdown().await?;
         }
         Ok(())
     }
@@ -446,10 +425,7 @@ impl DataClient for TxflowDataClient {
     }
 
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            cmd.book_type == BookType::L2_MBP,
-            "TxFlow depth requires L2 MBP"
-        );
+        nt_dex_support::subscriptions::require_l2(cmd.book_type)?;
         anyhow::ensure!(
             cmd.depth.is_none_or(|depth| depth.get() == WINDOW),
             "TxFlow book deltas cover the venue's {WINDOW}-level window; request no depth or {WINDOW}"
@@ -462,10 +438,7 @@ impl DataClient for TxflowDataClient {
     }
 
     fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            cmd.book_type == BookType::L2_MBP,
-            "TxFlow depth requires L2 MBP"
-        );
+        nt_dex_support::subscriptions::require_l2(cmd.book_type)?;
         anyhow::ensure!(
             cmd.depth.is_none_or(|depth| depth.get() == DEPTH10_LEN),
             "TxFlow book depth is published as the top {DEPTH10_LEN} levels only"
@@ -549,9 +522,7 @@ impl DataClient for TxflowDataClient {
         let id = request.single_instrument_id()?;
         let spec = self.spec(id)?;
         let client = request.client_id.unwrap_or(self.client_id);
-        let start = request.start.map(try_datetime_to_unix_nanos).transpose()?;
-        let end = request.end.map(try_datetime_to_unix_nanos).transpose()?;
-        ordered(start, end)?;
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request.limit.map(NonZeroUsize::get);
         self.response(request.request_id, move |http| async move {
             let page = http.recent_trades(spec).await?;
@@ -580,9 +551,7 @@ impl DataClient for TxflowDataClient {
         let (_, length) = candle_interval(&bar_type)?;
         let spec = self.spec(bar_type.instrument_id())?;
         let client = request.client_id.unwrap_or(self.client_id);
-        let start = request.start.map(try_datetime_to_unix_nanos).transpose()?;
-        let end = request.end.map(try_datetime_to_unix_nanos).transpose()?;
-        ordered(start, end)?;
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request
             .limit
             .map(NonZeroUsize::get)
@@ -625,51 +594,18 @@ impl DataClient for TxflowDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            request.venue.is_none_or(|requested| requested == venue()),
-            "requested instrument venue differs from TxFlow"
-        );
-        let client = request.client_id.unwrap_or(self.client_id);
         self.definitions(
             request.request_id,
             request.start.is_some() || request.end.is_some(),
-            move |instruments, received| {
-                Ok(DataResponse::Instruments(InstrumentsResponse::new(
-                    request.request_id,
-                    client,
-                    venue(),
-                    instruments,
-                    None,
-                    None,
-                    received,
-                    request.params,
-                )))
-            },
+            requests::instruments(request, self.client_id, venue())?,
         )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
-        let id = request.single_instrument_id()?;
-        let client = request.client_id.unwrap_or(self.client_id);
         self.definitions(
             request.request_id,
             request.start.is_some() || request.end.is_some(),
-            move |instruments, received| {
-                let instrument = instruments
-                    .into_iter()
-                    .find(|item| item.id() == id)
-                    .with_context(|| format!("unknown TxFlow instrument {id}"))?;
-                Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                    request.request_id,
-                    client,
-                    id,
-                    instrument,
-                    None,
-                    None,
-                    received,
-                    request.params,
-                ))))
-            },
+            requests::instrument(request, self.client_id)?,
         )
     }
 
@@ -701,6 +637,7 @@ impl DataClient for TxflowDataClient {
 mod tests {
     use super::*;
     use nautilus_common::live::runner::replace_data_event_sender;
+    use nautilus_model::enums::BookType;
     use nautilus_model::{
         enums::AggressorSide,
         identifiers::TradeId,
@@ -743,12 +680,10 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_keeps_the_head_from_a_start_and_the_tail_otherwise() -> anyhow::Result<()> {
+    fn a_limit_keeps_the_head_from_a_start_and_the_tail_otherwise() {
         assert_eq!(keep(vec![1, 2, 3, 4], Some(2), true), [1, 2]);
         assert_eq!(keep(vec![1, 2, 3, 4], Some(2), false), [3, 4]);
         assert_eq!(keep(vec![1, 2], None, true), [1, 2]);
-        assert!(ordered(Some(2.into()), Some(1.into())).is_err());
-        ordered(Some(1.into()), None)
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use super::{
     Channel, Data, DataEvent, Demand, Duration, EventSender, HashMap, Instant, Message, SinkExt,
-    Socket, Stream, StreamExt, SubscriptionHealth, json, sleep, timeout,
+    Socket, Source, Stream, StreamExt, SubscriptionHealth, json, sleep, timeout,
 };
 use anyhow::Context;
 use nautilus_model::identifiers::{InstrumentId, TradeId};
@@ -53,7 +53,13 @@ impl Stream {
         while !pong || !health.pending.is_empty() || !books.is_empty() {
             match socket.next().await.context("replacement socket ended")?? {
                 Message::Text(text) => {
-                    if let Some(data) = self.frame(&text, demand, &mut sequence, &mut health)? {
+                    if let Some(data) = self.frame(
+                        &text,
+                        demand,
+                        &mut sequence,
+                        &mut health,
+                        Source::Replacement,
+                    )? {
                         if let Data::BookDeltas(book) = &data {
                             books.remove(&book.instrument_id);
                         }

@@ -687,13 +687,22 @@ async fn explicit_requests_fetch_fresh_metadata_and_preserve_correlation() -> an
     };
     let expected = field(older, "id")?.to_owned();
     let response = json!({"success":true,"result":[newer,older],"pageInfo":{}});
+    let first_page = json!({"success":true,"result":[newer],"pageInfo":{"nextCursor":"older"}});
     let http_task = tokio::spawn(async move {
         for (url, body) in [
             ("/v1/markets", initial),
             ("/v1/markets", changed.to_string()),
             (
-                "/v1/perps/trades?market=US500-USD.P&limit=2",
+                "/v1/perps/trades?market=US500-USD.P&limit=1000",
                 response.to_string(),
+            ),
+            (
+                "/v1/perps/trades?market=US500-USD.P&limit=17",
+                first_page.to_string(),
+            ),
+            (
+                "/v1/perps/trades?market=US500-USD.P&limit=16&cursor=older",
+                "{}".to_owned(),
             ),
         ] {
             let (request, socket) = receive_http(&http).await?;
@@ -744,24 +753,26 @@ async fn assert_correlated_requests(
     assert_eq!(instrument.correlation_id, request_id);
     assert_eq!(instrument.data.price_increment().to_string(), "0.02");
     let request_id = UUID4::new();
+    let fill_time = Some("2026-11-23T13:06:45.773796862Z".parse()?);
     client.request_trades(RequestTrades::new(
         id,
-        None,
-        None,
+        fill_time,
+        fill_time,
         NonZeroUsize::new(2),
         Some(client.client_id()),
         request_id,
         stamp,
         None,
     ))?;
-    let trades = event(events, |event| {
-        if let DataEvent::Response(DataResponse::Trades(response)) = event {
-            Some(response.clone())
-        } else {
-            None
-        }
+    let mut response = event(events, |event| match event {
+        DataEvent::Response(response) => Some(response.clone()),
+        _ => None,
     })
     .await?;
+    response.trim_to_bounds();
+    let DataResponse::Trades(trades) = response else {
+        anyhow::bail!("expected trade history")
+    };
     assert_eq!(trades.correlation_id, request_id);
     assert_eq!(trades.data.len(), 2);
     assert_eq!(
@@ -773,5 +784,24 @@ async fn assert_correlated_requests(
             .as_str(),
         expected
     );
+    let invalid = UUID4::new();
+    client.request_trades(RequestTrades::new(
+        id,
+        None,
+        None,
+        NonZeroUsize::new(17),
+        Some(client.client_id()),
+        invalid,
+        stamp,
+        None,
+    ))?;
+    let failed = event(events, |event| match event {
+        DataEvent::RequestFailed(failed) => Some(anyhow::Ok(failed.clone())),
+        DataEvent::Response(_) => Some(Err(anyhow::anyhow!("unexpected partial history"))),
+        _ => None,
+    })
+    .await??;
+    assert_eq!(failed.request_id, invalid);
+    assert!(failed.response.is_none());
     Ok(())
 }

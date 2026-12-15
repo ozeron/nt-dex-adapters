@@ -12,7 +12,7 @@ use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol, Venue},
-    types::{Price, Quantity},
+    types::Price,
 };
 use rust_decimal::Decimal;
 
@@ -77,34 +77,6 @@ pub(crate) fn increment<T: std::str::FromStr<Err = String>>(value: &str) -> anyh
         "invalid GRVT increment {value}"
     );
     decimal.to_string().parse().map_err(anyhow::Error::msg)
-}
-
-fn on_step(value: &str, step: Decimal) -> anyhow::Result<Decimal> {
-    let decimal = Decimal::from_str_exact(value)?;
-    anyhow::ensure!(
-        !step.is_zero()
-            && decimal.is_sign_positive()
-            && !decimal.is_zero()
-            && decimal
-                .checked_rem(step)
-                .is_some_and(|remainder| remainder.is_zero()),
-        "{value} is off GRVT step {step}"
-    );
-    Ok(decimal)
-}
-
-pub(crate) fn price(value: &str, tick: Price) -> anyhow::Result<Price> {
-    Price::from_decimal_dp(on_step(value, tick.as_decimal())?, tick.precision)
-        .context("invalid GRVT price")
-}
-
-pub(crate) fn size(value: &str, step: Quantity) -> anyhow::Result<Quantity> {
-    Quantity::from_decimal_dp(on_step(value, step.as_decimal())?, step.precision)
-        .context("invalid GRVT quantity")
-}
-
-pub(crate) fn is_zero(value: &str) -> anyhow::Result<bool> {
-    Ok(Decimal::from_str_exact(value)?.is_zero())
 }
 
 pub(crate) fn reference_price(value: &str) -> anyhow::Result<Price> {

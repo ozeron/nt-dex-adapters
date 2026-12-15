@@ -1,8 +1,9 @@
 //! Public MDS. All data channels share the connection sequence.
 //! Each level2 pulse replaces the displayed book, including after reconnect.
 //! A payload that does not fit its instrument (for example a size off the declared lot)
-//! is quarantined with its raw frame and the socket stays up; transport, sequence and
-//! subscription failures still reconnect.
+//! is counted and skipped. Raw frames require debug mode. Transport, sequence and
+//! subscription failures still reconnect. A failed replacement leaves the active socket
+//! and its loss counters untouched.
 mod handover;
 
 use std::{
@@ -46,6 +47,12 @@ struct Envelope<'a> {
     kind: &'a str,
     symbol: Option<&'a str>,
     sequence: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Active,
+    Replacement,
 }
 
 #[derive(Default)]
@@ -229,7 +236,7 @@ impl Stream {
                         let message = incoming.context("QFEX stream closed")??;
                         match message {
                             Message::Text(text) => {
-                                if let Some(data) = self.frame(&text, &demand, &mut seq, &mut health)? {
+                                if let Some(data) = self.frame(&text, &demand, &mut seq, &mut health, Source::Active).inspect_err(|_| { self.config.quarantined.gap(); })? {
                                     output.publish(&self.sender, data)?;
                                 }
                             }
@@ -250,6 +257,7 @@ impl Stream {
         demand: &Demand,
         last: &mut Option<u64>,
         health: &mut SubscriptionHealth,
+        source: Source,
     ) -> anyhow::Result<Option<Data>> {
         let received = get_atomic_clock_realtime().get_time_ns();
         if self.config.debug_frames {
@@ -261,18 +269,17 @@ impl Stream {
                 health.acknowledged(text)?;
                 return Ok(None);
             }
-            "error" => anyhow::bail!("QFEX subscription rejected: {text}"),
+            "error" => anyhow::bail!("QFEX subscription rejected"),
             _ => {}
         }
         let Some(channel) = Channel::from_wire(frame.kind) else {
             return Ok(None);
         };
         let seq = frame.sequence.context("missing QFEX sequence")?;
-        if let Some(prior) = last.replace(seq) {
-            anyhow::ensure!(
-                prior.checked_add(1) == Some(seq),
-                "QFEX sequence discontinuity {prior} -> {seq}"
-            );
+        if let Some(prior) = last.replace(seq)
+            && prior.checked_add(1) != Some(seq)
+        {
+            anyhow::bail!("QFEX sequence discontinuity {prior} -> {seq}");
         }
         let spec = *self
             .instruments
@@ -284,12 +291,15 @@ impl Stream {
         };
         match Self::payload(text, channel, spec, limit, received, health) {
             Ok(data) => Ok(data),
+            Err(error) if source == Source::Replacement => Err(error),
             Err(error) => {
-                log::warn!(
-                    "QFEX {} {} message quarantined: {error:#}; raw={text}",
-                    channel.wire(),
-                    spec.id
-                );
+                if self.config.quarantined.add() {
+                    log::warn!(
+                        "QFEX {} {} message quarantined: {error:#}",
+                        channel.wire(),
+                        spec.id
+                    );
+                }
                 Ok(None)
             }
         }
@@ -547,8 +557,10 @@ mod tests {
                     r#"{"type":"subscribed","channels":["trade"],"symbols":["INTC-USD"]}"#,
                 ))
                 .await?;
-            socket.send(trade(1, "off-lot", "20.872")).await?;
-            socket.send(trade(2, "valid", "20.87")).await?;
+            for seq in 1..=32 {
+                socket.send(trade(seq, "off-lot", "20.872")).await?;
+            }
+            socket.send(trade(33, "valid", "20.87")).await?;
             while let Some(Ok(_)) = socket.next().await {}
             anyhow::Ok(())
         });
@@ -564,6 +576,21 @@ mod tests {
             cancel: cancel.clone(),
         };
         let (_demand, rx) = watch::channel(Demand::from([((Channel::Trades, spec.id), None)]));
+        let rejected = stream.config.quarantined.clone();
+        let mut health = SubscriptionHealth::default();
+        let bad = r#"{"type":"trade","sequence":1,"symbol":"INTC-USD"}"#;
+        assert!(
+            stream
+                .frame(
+                    bad,
+                    &rx.borrow(),
+                    &mut None,
+                    &mut health,
+                    Source::Replacement
+                )
+                .is_err()
+        );
+        assert_eq!(rejected.count(), 0);
         let task = tokio::spawn(stream.connect_and_run(rx).await?);
         let Some(DataEvent::Data(Data::Trade(tick))) =
             timeout(Duration::from_secs(5), events.recv()).await?
@@ -571,6 +598,7 @@ mod tests {
             anyhow::bail!("missing valid trade after quarantined one");
         };
         assert_eq!(tick.trade_id.as_str(), "valid");
+        assert_eq!(rejected.count(), 32);
         cancel.cancel();
         task.await?;
         server.await??;

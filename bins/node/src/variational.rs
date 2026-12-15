@@ -14,19 +14,15 @@ use std::{
 };
 
 use anyhow::Context;
-use log::LevelFilter;
 use nautilus_backtest::{config::BacktestEngineConfig, engine::BacktestEngine};
 use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
-    enums::Environment,
-    logging::logger::LoggerConfig,
     nautilus_actor,
 };
 use nautilus_core::{DurationNanos, UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_live::node::LiveNode;
 use nautilus_model::{
     data::{Data, MarkPriceUpdate},
-    identifiers::{ClientId, InstrumentId, TraderId},
+    identifiers::{ClientId, InstrumentId},
 };
 use nt_dex_variational::{
     Market, VARIATIONAL,
@@ -170,6 +166,7 @@ async fn record_marks(
     std::fs::create_dir_all(catalog_dir)?;
     std::fs::create_dir_all(staging)?;
     let transport = config.transport;
+    let quarantined = config.quarantined.clone();
     anyhow::ensure!(
         crate::record::staged_files(staging)?.is_empty(),
         "staging contains earlier files in {staging_dir}; use a clean catalog path"
@@ -177,24 +174,13 @@ async fn record_marks(
     verify_catalog_source(Path::new(catalog_dir), transport)?;
     let streaming =
         crate::record::streaming_config(catalog_dir, Duration::from_mins(15), &staging_dir)?;
-    let logging = LoggerConfig {
-        stdout_level: if config.debug_frames {
-            LevelFilter::Debug
-        } else {
-            LevelFilter::Info
-        },
-        ..Default::default()
-    };
-    let mut node = LiveNode::builder(TraderId::from("OMNI-RECORDER-001"), Environment::Live)?
-        .with_logging(logging)
-        .with_delay_post_stop_secs(2)
-        .with_streaming_config(streaming)
-        .add_data_client(
-            Some(VARIATIONAL.to_owned()),
-            Box::new(VariationalDataClientFactory),
-            Box::new(config),
-        )?
-        .build()?;
+    let mut node = crate::record::node(
+        "OMNI-RECORDER-001",
+        streaming,
+        config.debug_frames,
+        Box::new(VariationalDataClientFactory),
+        Box::new(config),
+    )?;
     let counts = Arc::new(Mutex::new(BTreeMap::new()));
     node.add_actor(observer(
         Arc::clone(&counts),
@@ -203,25 +189,8 @@ async fn record_marks(
         None,
     ))?;
 
-    let handle = node.handle();
-    let stop = duration.map(|limit| {
-        tokio::spawn(async move {
-            tokio::time::sleep(limit).await;
-            handle.stop();
-        })
-    });
     let started_at = get_atomic_clock_realtime().get_time_ns();
-    let result = node.run().await;
-    if let Some(stop) = stop {
-        stop.abort();
-    }
-    node.dispose();
-    result?;
-    anyhow::ensure!(
-        crate::record::staged_files(staging)?.is_empty(),
-        "Omni Feather staging files remain in {staging_dir}"
-    );
-
+    crate::record::run(&mut node, catalog_dir, duration, &quarantined).await?;
     let received = counts
         .lock()
         .map_err(|_| anyhow::anyhow!("Omni counts lock poisoned"))?;

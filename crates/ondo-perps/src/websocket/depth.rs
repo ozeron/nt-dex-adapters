@@ -170,6 +170,7 @@ impl Stream {
         {
             Ok(books) => books,
             Err(error) => {
+                self.config.quarantined.add();
                 depth.reject_unidentified(demand, &error);
                 return Ok(());
             }
@@ -179,6 +180,7 @@ impl Stream {
             let book: WireBook<'_> = match serde_json::from_str(raw.get()) {
                 Ok(book) => book,
                 Err(error) => {
+                    self.config.quarantined.add();
                     if let Ok(header) = serde_json::from_str::<Market<'_>>(raw.get()) {
                         if let Some(spec) = self.instruments.get(header.market)
                             && let Some((_, freshness)) = depth.active(spec.id, demand)
@@ -198,6 +200,7 @@ impl Stream {
                 continue;
             };
             let Some(left) = remaining.checked_sub(book.snapshot_rows()) else {
+                self.config.quarantined.add();
                 reject(spec.id, freshness, &"depth message exceeded the row budget");
                 continue;
             };
@@ -210,7 +213,10 @@ impl Stream {
                     }
                     *freshness = Freshness::Fresh;
                 }
-                Err(error) => reject(spec.id, freshness, &error),
+                Err(error) => {
+                    self.config.quarantined.add();
+                    reject(spec.id, freshness, &error);
+                }
             }
         }
         Ok(())

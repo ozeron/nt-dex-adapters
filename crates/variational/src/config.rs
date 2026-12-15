@@ -28,6 +28,7 @@ pub struct VariationalDataClientConfig {
     pub http_timeout_secs: u64,
     pub poll_interval_secs: u64,
     pub debug_frames: bool,
+    pub quarantined: nt_dex_support::quality::Quarantined,
 }
 
 impl Default for VariationalDataClientConfig {
@@ -40,6 +41,7 @@ impl Default for VariationalDataClientConfig {
             http_timeout_secs: 15,
             poll_interval_secs: 30,
             debug_frames: false,
+            quarantined: nt_dex_support::quality::Quarantined::default(),
         }
     }
 }

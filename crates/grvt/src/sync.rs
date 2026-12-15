@@ -109,7 +109,7 @@ impl TradeHole {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TradeWatermark {
     since: Option<UnixNanos>,
     last: Option<(TradeKey, UnixNanos)>,

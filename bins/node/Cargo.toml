@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+nt-dex-support.workspace = true
 anyhow = "1"
 log = "0.4"
 nautilus-backtest.workspace = true

@@ -14,6 +14,7 @@ pub struct OndoDataClientConfig {
     pub max_full_depth_markets: usize,
     pub depth_rows_per_message: usize,
     pub debug_frames: bool,
+    pub quarantined: nt_dex_support::quality::Quarantined,
 }
 
 impl Default for OndoDataClientConfig {
@@ -27,6 +28,7 @@ impl Default for OndoDataClientConfig {
             max_full_depth_markets: 16,
             depth_rows_per_message: 4_096,
             debug_frames: false,
+            quarantined: nt_dex_support::quality::Quarantined::default(),
         }
     }
 }

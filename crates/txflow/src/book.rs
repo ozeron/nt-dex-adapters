@@ -125,18 +125,15 @@ impl Ladder {
         ts_init: UnixNanos,
     ) -> anyhow::Result<Option<OrderBookDepth>> {
         let level = |(&price, &(size, count)): (&Price, &(Quantity, u32))| (price, size, count);
-        let top: Top = (
-            self.bids
-                .iter()
-                .rev()
-                .take(DEPTH10_LEN)
-                .map(level)
-                .collect(),
-            self.asks.iter().take(DEPTH10_LEN).map(level).collect(),
-        );
-        if self.top.as_ref() == Some(&top) {
+        let bids = self.bids.iter().rev().take(DEPTH10_LEN).map(level);
+        let asks = self.asks.iter().take(DEPTH10_LEN).map(level);
+        if let Some((old_bids, old_asks)) = &self.top
+            && bids.clone().eq(old_bids.iter().copied())
+            && asks.clone().eq(old_asks.iter().copied())
+        {
             return Ok(None);
         }
+        let top: Top = (bids.collect(), asks.collect());
         let orders = |side, levels: &[Level]| -> Vec<BookOrder> {
             levels
                 .iter()

@@ -11,18 +11,19 @@ use anyhow::Context;
 use nautilus_core::{UnixNanos, datetime::iso8601_to_unix_nanos};
 use nautilus_model::{
     data::{
-        BookOrder, Data, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, OrderBookDelta,
-        OrderBookDeltas, QuoteTick, TradeTick,
+        Data, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, OrderBookDeltas, QuoteTick,
+        TradeTick,
     },
-    enums::{AggressorSide, BookAction, OrderSide, RecordFlag},
+    enums::AggressorSide,
     identifiers::{InstrumentId, Symbol, TradeId},
     instruments::{CryptoPerpetual, InstrumentAny},
     types::{Currency, Price, Quantity, fixed::FIXED_PRECISION},
 };
+use nt_dex_support::levels::{price, size, snapshot};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::common::{book_price, instrument_id, price, size};
+use crate::common::{book_price, instrument_id};
 
 const SIZE_INCREMENT: &str = "0.00000001";
 
@@ -280,13 +281,6 @@ pub(crate) struct WireBook<'a> {
 }
 
 impl WireBook<'_> {
-    pub(crate) fn snapshot_rows(&self) -> usize {
-        self.bids
-            .len()
-            .saturating_add(self.asks.len())
-            .saturating_add(1)
-    }
-
     pub(crate) fn quote(
         &self,
         spec: TickSpec,
@@ -321,63 +315,29 @@ impl WireBook<'_> {
         limit: u16,
     ) -> anyhow::Result<OrderBookDeltas> {
         anyhow::ensure!(
-            self.symbol == spec.id.symbol.as_str()
+            limit > 0
+                && self.symbol == spec.id.symbol.as_str()
                 && self.bids.len() <= 20
                 && self.asks.len() <= 20,
             "invalid QFEX book envelope"
         );
-        let event = iso8601_to_unix_nanos(self.time)?;
-        #[expect(clippy::as_conversions, reason = "fieldless enum to its u8 repr")]
-        let flags = RecordFlag::F_SNAPSHOT as u8;
-        #[expect(clippy::as_conversions, reason = "fieldless enum to its u8 repr")]
-        let last = RecordFlag::F_LAST as u8;
-        let mut deltas = Vec::with_capacity(self.snapshot_rows());
-        let mut reset = OrderBookDelta::clear(spec.id, self.sequence, event, received);
-        reset.flags = flags;
-        deltas.push(reset);
-        if let (Some([bid, _]), Some([ask, _])) = (self.bids.first(), self.asks.first()) {
-            anyhow::ensure!(
-                book_price(bid, spec.tick)? < book_price(ask, spec.tick)?,
-                "crossed Qfex depth for {}",
-                spec.id
-            );
-        }
-        for (side, levels) in [(OrderSide::Buy, &self.bids), (OrderSide::Sell, &self.asks)] {
-            let mut previous = None;
-            for [raw_price, raw_size] in levels.iter().take(usize::from(limit)) {
-                let px = book_price(raw_price, spec.tick)?;
-                anyhow::ensure!(
-                    previous.is_none_or(|old| if side == OrderSide::Buy {
-                        px < old
-                    } else {
-                        px > old
-                    }),
-                    "unordered Qfex depth for {}",
-                    spec.id
-                );
-                previous = Some(px);
-                let order = BookOrder::new(side, px, size(raw_size, spec.lot)?, 0);
-                deltas.push(OrderBookDelta::new_checked(
-                    spec.id,
-                    BookAction::Add,
-                    order,
-                    flags,
-                    self.sequence,
-                    event,
-                    received,
-                )?);
-            }
-        }
-        if let Some(delta) = deltas.last_mut() {
-            delta.flags |= last;
-        }
-        OrderBookDeltas::new_checked(spec.id, deltas)
+        let limit = usize::from(limit);
+        snapshot(
+            spec.id,
+            self.sequence,
+            iso8601_to_unix_nanos(self.time)?,
+            received,
+            self.bids.get(..limit).unwrap_or(&self.bids),
+            self.asks.get(..limit).unwrap_or(&self.asks),
+            |[px, qty]| Ok((book_price(px, spec.tick)?, size(qty, spec.lot)?)),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nautilus_model::enums::{BookAction, OrderSide};
     use serde::Deserialize;
 
     #[derive(Deserialize)]
@@ -410,6 +370,19 @@ mod tests {
             assert_eq!(first.sequence, book.sequence);
             assert_eq!(batch.ts_init, row.ts_recv_ns);
             assert_eq!(batch.deltas.len(), book.bids.len() + book.asks.len() + 1);
+            assert!(book.snapshot(spec, row.ts_recv_ns, 0).is_err());
+            let shallow = book.snapshot(spec, row.ts_recv_ns, 1)?;
+            assert_eq!(shallow.deltas.len(), 3);
+            for side in [OrderSide::Buy, OrderSide::Sell] {
+                let top = |book: &OrderBookDeltas| {
+                    book.deltas
+                        .iter()
+                        .find(|row| row.order.side == Some(side))
+                        .map(|row| row.order)
+                        .context("missing top")
+                };
+                assert_eq!(top(&shallow)?, top(&batch)?);
+            }
         }
         Ok(())
     }

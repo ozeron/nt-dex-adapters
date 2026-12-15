@@ -19,11 +19,12 @@ use nautilus_model::{
     enums::{BarAggregation, PriceType},
     types::{Price, Quantity, fixed::FIXED_PRECISION},
 };
+use nt_dex_support::levels::price_decimal as price;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Deserialize;
 
 use crate::{
-    common::{decimal, price},
+    common::decimal,
     parse::{MarketSpec, Response},
 };
 

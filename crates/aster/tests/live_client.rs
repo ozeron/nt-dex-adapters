@@ -86,6 +86,8 @@ struct Connection {
 
 struct State {
     exchange_info: String,
+    trades: String,
+    pause_next_trades: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     snapshot_update_id: u64,
     pause_next_snapshot: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     http_requests: Vec<String>,
@@ -116,6 +118,8 @@ impl Venue {
     async fn start() -> Self {
         let state = Arc::new(Mutex::new(State {
             exchange_info: EXCHANGE_INFO.to_owned(),
+            trades: HTTP_TRADES.to_owned(),
+            pause_next_trades: None,
             snapshot_update_id: 0,
             pause_next_snapshot: None,
             http_requests: Vec::new(),
@@ -272,7 +276,7 @@ async fn serve_http(mut socket: tokio::net::TcpStream, state: Arc<Mutex<State>>)
         } else if path.starts_with("/fapi/v1/depth") {
             DEPTH_SNAPSHOT.replace("668462586092", &state.snapshot_update_id.to_string())
         } else if path.starts_with("/fapi/v1/trades") {
-            HTTP_TRADES.to_owned()
+            state.trades.clone()
         } else if path.starts_with("/fapi/v1/fundingRate") {
             r#"[{"symbol":"SOLUSDT","fundingTime":1795305600000,"fundingRate":"-0.00001244"},
                 {"symbol":"SOLUSDT","fundingTime":1795334400001,"fundingRate":"0.00006146"}]"#
@@ -282,6 +286,8 @@ async fn serve_http(mut socket: tokio::net::TcpStream, state: Arc<Mutex<State>>)
         };
         let pause = if path.starts_with("/fapi/v1/depth") {
             state.pause_next_snapshot.take()
+        } else if path.starts_with("/fapi/v1/trades") {
+            state.pause_next_trades.take()
         } else {
             None
         };
@@ -505,13 +511,14 @@ impl Harness {
             .unwrap();
     }
 
-    async fn request_trades(
-        &mut self,
+    fn submit_trades(
+        &self,
         instrument_id: InstrumentId,
         window: (Option<u64>, Option<u64>),
         limit: usize,
-    ) -> Vec<(String, u64)> {
+    ) -> UUID4 {
         let to_timestamp = |ms: u64| UnixNanos::from(ms * 1_000_000).to_datetime_utc();
+        let request_id = UUID4::new();
         self.client
             .request_trades(RequestTrades::new(
                 vec![instrument_id],
@@ -519,27 +526,48 @@ impl Harness {
                 window.1.map(to_timestamp),
                 NonZeroUsize::new(limit),
                 Some(self.client.client_id()),
-                UUID4::new(),
+                request_id,
                 UnixNanos::default(),
                 None,
             ))
             .unwrap();
-        self.next("trades response", |event| match event {
-            DataEvent::Response(DataResponse::Trades(response)) => Some(
-                response
-                    .data
-                    .iter()
-                    .map(|trade| {
-                        (
-                            trade.trade_id.to_string(),
-                            trade.ts_event.as_u64() / 1_000_000,
-                        )
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        })
-        .await
+        request_id
+    }
+
+    async fn history(&mut self) -> DataResponse {
+        let mut response = self
+            .next("history response", |event| match event {
+                DataEvent::Response(response) => Some(response.clone()),
+                DataEvent::RequestFailed(failed) => panic!("history failed: {}", failed.reason),
+                _ => None,
+            })
+            .await;
+        response.trim_to_bounds();
+        response
+    }
+
+    async fn request_trades(
+        &mut self,
+        instrument_id: InstrumentId,
+        window: (Option<u64>, Option<u64>),
+        limit: usize,
+    ) -> Vec<(String, u64)> {
+        let id = self.submit_trades(instrument_id, window, limit);
+        let DataResponse::Trades(response) = self.history().await else {
+            panic!("expected trades");
+        };
+        assert_eq!(response.correlation_id, id);
+        response
+            .data
+            .iter()
+            .map(|trade| {
+                assert_eq!(trade.ts_event, trade.ts_init);
+                (
+                    trade.trade_id.to_string(),
+                    trade.ts_event.as_u64() / 1_000_000,
+                )
+            })
+            .collect()
     }
 
     async fn stop(mut self) {
@@ -1071,7 +1099,7 @@ fn streams_spread_over_connections_at_the_stream_limit() {
         }
 
         let sent = harness.venue.state.lock().unwrap().control.len();
-        harness.subscribe_trades(&["XAUUSD1"]);
+        assert!(harness.try_subscribe_trades(&["XAUUSD1"]).is_err());
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(harness.venue.state.lock().unwrap().control.len(), sent);
 
@@ -1195,6 +1223,55 @@ fn refresh_publishes_changed_instruments_and_retires_removed_ones() {
 }
 
 #[test]
+fn instrument_discovery_works_before_connect_and_rejects_bad_bounds_locally() {
+    run(async {
+        let venue = Venue::start().await;
+        let (sender, mut events) = unbounded_channel::<DataEvent>();
+        replace_data_event_sender(sender);
+        let client = AsterDataClient::new(ClientId::new(ASTER), venue.config()).unwrap();
+        let id = UUID4::new();
+        let request = |start, end| {
+            RequestInstruments::new(
+                start,
+                end,
+                None,
+                Some(instrument_id("SOLUSDT").venue),
+                id,
+                UnixNanos::default(),
+                None,
+            )
+        };
+        let epoch = UnixNanos::default().to_datetime_utc();
+        let before = "1969-12-31T23:59:59Z".parse().unwrap();
+        let after = UnixNanos::from(1).to_datetime_utc();
+        assert!(
+            client
+                .request_instruments(request(Some(before), None))
+                .is_err()
+        );
+        assert!(
+            client
+                .request_instruments(request(Some(after), Some(epoch)))
+                .is_err()
+        );
+        client.request_instruments(request(None, None)).unwrap();
+        let event = tokio::time::timeout(TIMEOUT, events.recv()).await.unwrap();
+        let Some(DataEvent::Response(DataResponse::Instruments(response))) = event else {
+            panic!("expected instrument discovery");
+        };
+        assert_eq!(response.correlation_id, id);
+        assert!(
+            response
+                .data
+                .iter()
+                .any(|item| item.id() == instrument_id("SOLUSDT"))
+        );
+        assert_eq!(venue.requests("/fapi/v1/exchangeInfo"), 1);
+        assert!(client.is_disconnected());
+    });
+}
+
+#[test]
 fn instrument_requests_observe_changes_before_the_next_refresh() {
     run(async {
         let mut harness = Harness::start(|_| {}).await;
@@ -1285,8 +1362,8 @@ fn funding_history_request_returns_settled_rates() {
             .client
             .request_funding_rates(RequestFundingRates::new(
                 vec![sol],
-                None,
-                None,
+                Some(UnixNanos::from(1_795_305_600_000_000_000).to_datetime_utc()),
+                Some(UnixNanos::from(1_795_334_400_001_000_000).to_datetime_utc()),
                 NonZeroUsize::new(2),
                 Some(harness.client.client_id()),
                 UUID4::new(),
@@ -1295,14 +1372,10 @@ fn funding_history_request_returns_settled_rates() {
             ))
             .unwrap();
 
-        let rates = harness
-            .next("funding rates response", |event| match event {
-                DataEvent::Response(DataResponse::FundingRates(response)) => {
-                    Some(response.data.iter().copied().collect::<Vec<_>>())
-                }
-                _ => None,
-            })
-            .await;
+        let DataResponse::FundingRates(response) = harness.history().await else {
+            panic!("expected funding rates");
+        };
+        let rates = response.data;
         assert_eq!(rates.len(), 2);
         assert_eq!(rates[0].instrument_id, sol);
         assert_eq!(rates[0].rate.to_string(), "-0.00001244");
@@ -1371,6 +1444,42 @@ fn trade_history_request_returns_recent_trades() {
                 .requests("/fapi/v1/trades?symbol=BTCUSDT&limit=1000"),
             2
         );
+        harness.stop().await;
+    });
+}
+
+#[test]
+fn malformed_and_cancelled_trade_history_each_fail_once() {
+    run(async {
+        let mut harness = Harness::start(|_| {}).await;
+        let btc = instrument_id("BTCUSDT");
+        harness.venue.state.lock().unwrap().trades = "{}".to_owned();
+        let invalid = harness.submit_trades(btc, (None, None), 2);
+        let failure = |event: &DataEvent| match event {
+            DataEvent::RequestFailed(failed) => Some(failed.request_id),
+            DataEvent::Response(response) => panic!("unexpected success {response:?}"),
+            _ => None,
+        };
+        assert_eq!(harness.next("invalid response", failure).await, invalid);
+
+        let (ready, received) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        {
+            let mut state = harness.venue.state.lock().unwrap();
+            state.trades = HTTP_TRADES.to_owned();
+            state.pause_next_trades = Some((ready, paused));
+        }
+        let cancelled = harness.submit_trades(btc, (None, None), 2);
+        tokio::time::timeout(TIMEOUT, received)
+            .await
+            .unwrap()
+            .unwrap();
+        harness.client.stop().unwrap();
+        assert_eq!(harness.next("cancelled request", failure).await, cancelled);
+        let _ = resume.send(());
+        harness
+            .expect_none("second completion", |event| failure(event).is_some())
+            .await;
         harness.stop().await;
     });
 }
@@ -1592,6 +1701,77 @@ fn a_snapshot_applied_late_does_not_put_the_book_out_of_order() {
         assert_eq!(seen.first().map(|(sequence, _)| *sequence), Some(1_000));
         assert!(seen.is_sorted_by_key(|(sequence, _)| *sequence), "{seen:?}");
         assert!(seen.is_sorted_by_key(|(_, ts_init)| *ts_init), "{seen:?}");
+        harness.stop().await;
+    });
+}
+
+#[test]
+fn rejects_unsupported_depth_and_reserves_capacity_before_dispatch() {
+    run(async {
+        let mut harness = Harness::start(|config| {
+            config.max_streams_per_connection = 1;
+            config.max_connections = 1;
+        })
+        .await;
+        for (kind, depth) in [
+            (BookType::L3_MBO, None),
+            (BookType::L2_MBP, NonZeroUsize::new(5)),
+        ] {
+            let cmd = SubscribeBookDeltas::new(
+                ids(&["SOLUSDT"]),
+                kind,
+                Some(harness.client.client_id()),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                depth,
+                false,
+                None,
+                None,
+            );
+            assert!(harness.client.subscribe_book_deltas(cmd).is_err());
+        }
+        let error = harness
+            .try_subscribe_trades(&["BTCUSDT", "SOLUSDT"])
+            .unwrap_err();
+        let partial = error
+            .downcast_ref::<nautilus_common::messages::data::SubscriptionError>()
+            .unwrap();
+        assert_eq!(partial.instrument_ids_accepted, ids(&["BTCUSDT"]));
+        harness.venue.wait_for_stream("btcusdt@trade").await;
+        assert!(harness.try_subscribe_trades(&["SOLUSDT"]).is_err());
+        harness.unsubscribe_trades(&["BTCUSDT"]);
+        harness.subscribe_trades(&["SOLUSDT"]);
+        harness.venue.wait_for_stream("solusdt@trade").await;
+        harness.stop().await;
+    });
+}
+
+#[test]
+fn oversized_ingress_stops_session_and_requires_a_new_connection() {
+    run(async {
+        let losses = nt_dex_support::quality::Quarantined::default();
+        let mut harness = Harness::start(|config| {
+            config.ingress_buffer_bytes = 1024;
+            config.quarantined = losses.clone();
+        })
+        .await;
+        harness.subscribe_trades(&["BTCUSDT"]);
+        harness.venue.wait_for_stream("btcusdt@trade").await;
+        harness.venue.push_on(0, &"x".repeat(2048));
+        tokio::time::timeout(TIMEOUT, async {
+            while harness.client.is_connected() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(losses.totals().dropped > 0);
+        assert!(harness.try_subscribe_trades(&["BTCUSDT"]).is_err());
+        harness.client.connect().await.unwrap();
+        harness.subscribe_trades(&["BTCUSDT"]);
+        harness.venue.push(&trade_frame("BTCUSDT", 1)).await;
+        harness.next("trade after fresh connection", trade).await;
         harness.stop().await;
     });
 }

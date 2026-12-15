@@ -15,11 +15,12 @@ use nautilus_model::{
     orderbook::OrderBook,
     types::{Price, Quantity},
 };
+use nt_dex_support::levels::price;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::{
-    common::{nanos, percent_rate, price},
+    common::{nanos, percent_rate},
     parse::{Text, TickSpec, TradeKey, WireBook, WireTrade},
 };
 

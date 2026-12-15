@@ -1,4 +1,4 @@
-//! Explicit client reconnect must restore the subscriptions retained by the data engine.
+//! Loopback sessions exercise demand restoration, mixed REST and socket ordering and shutdown.
 
 use std::time::Duration;
 
@@ -7,18 +7,57 @@ use futures_util::{SinkExt, StreamExt};
 use nautilus_common::{
     clients::DataClient,
     live::{runner::replace_data_event_sender, sender::EventSender},
-    messages::data::SubscribeTrades,
+    messages::{
+        DataEvent,
+        data::{SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeTrades},
+    },
 };
 use nautilus_core::UUID4;
-use nautilus_model::identifiers::ClientId;
+use nautilus_model::{
+    data::{
+        Data::{Instrument, InstrumentStatus, MarkPrice},
+        HasTsInit,
+    },
+    identifiers::ClientId,
+};
 use nt_dex_txflow::{config::TxflowDataClientConfig, data::TxflowDataClient, instrument_id};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::mpsc,
     time::timeout,
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+
+fn raw(fixture: &str) -> anyhow::Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Capture {
+        raw: String,
+    }
+    Ok(serde_json::from_str::<Capture>(fixture)?.raw)
+}
+
+async fn metadata_request(http: &TcpListener) -> anyhow::Result<TcpStream> {
+    let (mut socket, _) = http.accept().await?;
+    let mut request = Vec::new();
+    while !request.ends_with(b"}") {
+        anyhow::ensure!(
+            socket.read_buf(&mut request).await? > 0,
+            "incomplete metadata request"
+        );
+    }
+    assert!(String::from_utf8_lossy(&request).contains("perpMeta"));
+    Ok(socket)
+}
+
+async fn reply(mut socket: TcpStream, body: &str) -> anyhow::Result<()> {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn explicit_reconnect_restores_trade_subscription() -> anyhow::Result<()> {
@@ -30,27 +69,9 @@ async fn explicit_reconnect_restores_trade_subscription() -> anyhow::Result<()> 
         ..Default::default()
     };
     let http_task = tokio::spawn(async move {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../test_data/perpMeta.jsonl"))?;
-        let body = fixture["raw"].as_str().context("raw metadata")?;
+        let body = raw(include_str!("../test_data/perpMeta.jsonl"))?;
         for _ in 0..2 {
-            let (mut socket, _) = http.accept().await?;
-            let mut request = Vec::new();
-            while !request.ends_with(b"}") {
-                anyhow::ensure!(
-                    socket.read_buf(&mut request).await? > 0,
-                    "incomplete metadata request"
-                );
-            }
-            socket
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await?;
+            reply(metadata_request(&http).await?, &body).await?;
         }
         anyhow::Ok(())
     });
@@ -106,6 +127,125 @@ async fn explicit_reconnect_restores_trade_subscription() -> anyhow::Result<()> 
     client.disconnect().await?;
     http_task.await??;
     ws_task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_and_socket_publish_in_stamp_order_and_stop_together() -> anyhow::Result<()> {
+    timeout(Duration::from_secs(8), mixed_session()).await?
+}
+
+async fn wait_for_marks(socket: &mut WebSocketStream<TcpStream>) -> anyhow::Result<()> {
+    loop {
+        let frame = socket.next().await.context("expected subscription")??;
+        let msg: serde_json::Value = serde_json::from_str(frame.to_text()?)?;
+        if msg.get("method").and_then(serde_json::Value::as_str) == Some("ping") {
+            socket.send(Message::text(r#"{"method":"PONG"}"#)).await?;
+        } else {
+            assert_eq!(
+                msg.pointer("/subscription/type")
+                    .and_then(serde_json::Value::as_str),
+                Some("allAssetCtxs")
+            );
+            return Ok(());
+        }
+    }
+}
+
+async fn mixed_session() -> anyhow::Result<()> {
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let ws = TcpListener::bind("127.0.0.1:0").await?;
+    let config = TxflowDataClientConfig {
+        url_http: format!("http://{}", http.local_addr()?),
+        url_ws: format!("ws://{}", ws.local_addr()?),
+        ..Default::default()
+    };
+    let metadata = raw(include_str!("../test_data/perpMeta.jsonl"))?;
+    let marks = Message::text(raw(include_str!("../test_data/allAssetCtxs.jsonl"))?);
+    let (sender, mut events) = mpsc::unbounded_channel();
+    replace_data_event_sender(EventSender::from(sender));
+    let client_id = ClientId::from("TXFLOW");
+    let mut client = TxflowDataClient::new(client_id, &config)?;
+    let ((), mut socket) = tokio::try_join!(client.connect(), async {
+        reply(metadata_request(&http).await?, &metadata).await?;
+        anyhow::Ok(accept_async(ws.accept().await?.0).await?)
+    })?;
+    while let Ok(event) = events.try_recv() {
+        assert!(matches!(event, DataEvent::Data(Instrument(_))));
+    }
+    let ids = [instrument_id("BTC-USDC")?, instrument_id("ETH-USDC")?];
+    client.subscribe_mark_prices(SubscribeMarkPrices::new(
+        ids,
+        Some(client_id),
+        None,
+        UUID4::new(),
+        0.into(),
+        None,
+        None,
+    ))?;
+    wait_for_marks(&mut socket).await?;
+    let status = || {
+        SubscribeInstrumentStatus::new(
+            ids,
+            Some(client_id),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        )
+    };
+    let mut previous = 0.into();
+    for _ in 0..3 {
+        client.subscribe_instrument_status(status())?;
+        let pending = metadata_request(&http).await?;
+        socket.send(marks.clone()).await?;
+        for _ in ids {
+            let Some(DataEvent::Data(MarkPrice(mark))) = events.recv().await else {
+                anyhow::bail!("socket must keep publishing while the REST poll waits")
+            };
+            assert!(mark.ts_init > previous);
+            previous = mark.ts_init;
+        }
+        tokio::try_join!(reply(pending, &metadata), async {
+            socket.send(marks.clone()).await?;
+            anyhow::Ok(())
+        })?;
+        let mut batch = Vec::new();
+        for _ in 0..4 {
+            let Some(DataEvent::Data(data)) = events.recv().await else {
+                anyhow::bail!("expected a mark or status")
+            };
+            assert!(data.ts_init() > previous);
+            previous = data.ts_init();
+            batch.push(data);
+        }
+        assert!(matches!(
+            batch.as_slice(),
+            [
+                InstrumentStatus(_),
+                InstrumentStatus(_),
+                MarkPrice(_),
+                MarkPrice(_)
+            ] | [
+                MarkPrice(_),
+                MarkPrice(_),
+                InstrumentStatus(_),
+                InstrumentStatus(_)
+            ]
+        ));
+    }
+    client.subscribe_instrument_status(status())?;
+    let pending = metadata_request(&http).await?;
+    client.disconnect().await?;
+    assert!(client.is_disconnected());
+    let _ = reply(pending, &metadata).await;
+    while let Some(Ok(frame)) = socket.next().await {
+        if frame.is_close() {
+            break;
+        }
+    }
+    assert!(events.try_recv().is_err());
     Ok(())
 }
 
