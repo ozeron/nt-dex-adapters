@@ -4,8 +4,11 @@
 //! changed-level batches (Add, Update, Delete) after a market's first snapshot, as
 //! `nt_dex_support::levels::ChangedLevels` publishes them, and checks the rebuilt book instead:
 //! a Clear only at the start of a batch, only Adds after a Clear, no `F_SNAPSHOT` on changed
-//! levels, no more levels per side than the recorded depth, and never crossed. Snapshot Adds
-//! are not required to carry `F_SNAPSHOT`, so catalogs written before changed levels replay.
+//! levels, no more levels per side than the recorded depth, and never crossed. Each changed-level
+//! batch must advance the market's sequence without moving event time back, and must Add only
+//! absent prices and Update or Delete only present ones, so a lost or stale batch fails instead
+//! of hiding inside an uncrossed book. Snapshot Adds are not required to carry `F_SNAPSHOT`, and a
+//! snapshot may restart the sequence, so catalogs written before changed levels replay.
 
 use crate::replay::{Expected, Replay};
 use anyhow::Context;
@@ -16,12 +19,13 @@ use nautilus_common::{
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::{DataRef, OrderBookDeltas, QuoteTick, TradeTick},
-    enums::{BookAction, BookType, RecordFlag},
+    enums::{BookAction, BookType, OrderSide, RecordFlag},
     identifiers::{ClientId, InstrumentId},
     orderbook::OrderBook,
+    types::Price,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroUsize,
     sync::{
         Arc,
@@ -216,6 +220,7 @@ pub(crate) struct Snapshots {
     limits: BTreeMap<InstrumentId, u16>,
     books: HashMap<InstrumentId, OrderBook>,
     changes: bool,
+    last: HashMap<InstrumentId, (u64, UnixNanos)>,
 }
 
 impl Snapshots {
@@ -224,6 +229,7 @@ impl Snapshots {
             limits,
             books: HashMap::new(),
             changes: false,
+            last: HashMap::new(),
         }
     }
 
@@ -277,6 +283,11 @@ impl Snapshots {
             .books
             .entry(id)
             .or_insert_with(|| OrderBook::new(id, BookType::L2_MBP));
+        let position = (batch.sequence, batch.ts_event);
+        if !replaces {
+            follows(book, self.last.get(&id).copied(), batch)?;
+        }
+        self.last.insert(id, position);
         book.apply_deltas(batch)?;
         if limit != 0 {
             anyhow::ensure!(
@@ -299,6 +310,42 @@ impl Snapshots {
         );
         Ok(())
     }
+}
+
+fn follows(
+    book: &OrderBook,
+    last: Option<(u64, UnixNanos)>,
+    batch: &OrderBookDeltas,
+) -> anyhow::Result<()> {
+    let id = batch.instrument_id;
+    anyhow::ensure!(
+        last.is_some_and(
+            |(sequence, ts_event)| batch.sequence > sequence && batch.ts_event >= ts_event
+        ),
+        "changed levels for {id} do not follow the previous batch"
+    );
+    let mut bids: BTreeSet<Price> = book.bids(None).map(|level| level.price.value).collect();
+    let mut asks: BTreeSet<Price> = book.asks(None).map(|level| level.price.value).collect();
+    for row in &batch.deltas {
+        let levels = match row.order.side {
+            Some(OrderSide::Buy) => &mut bids,
+            Some(OrderSide::Sell) => &mut asks,
+            None => anyhow::bail!("changed level without side for {id}"),
+        };
+        let price = row.order.price;
+        let valid = match row.action {
+            BookAction::Add => levels.insert(price),
+            BookAction::Update => levels.contains(&price),
+            BookAction::Delete => levels.remove(&price),
+            BookAction::Clear => false,
+        };
+        anyhow::ensure!(
+            valid,
+            "{:?} for {id} at {price} does not match the rebuilt book",
+            row.action
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -351,6 +398,16 @@ mod tests {
         OrderBookDeltas::new_checked(id, deltas)
     }
 
+    fn at(mut book: OrderBookDeltas, sequence: u64, ts_event: u64) -> OrderBookDeltas {
+        book.sequence = sequence;
+        book.ts_event = ts_event.into();
+        for row in &mut book.deltas {
+            row.sequence = sequence;
+            row.ts_event = ts_event.into();
+        }
+        book
+    }
+
     #[test]
     fn changed_levels_are_checked_against_the_rebuilt_book() -> anyhow::Result<()> {
         use BookAction::{Add, Clear, Delete, Update};
@@ -360,7 +417,7 @@ mod tests {
             &[(Clear, Buy, "0"), (Add, Buy, "10"), (Add, Sell, "11")],
             true,
         )?;
-        let diff = batch(&[(Delete, Buy, "10"), (Add, Buy, "9")], false)?;
+        let diff = at(batch(&[(Delete, Buy, "10"), (Add, Buy, "9")], false)?, 2, 2);
         let mut strict = Snapshots::new(BTreeMap::from([(id, 1)]));
         strict.check(&full)?;
         assert!(strict.check(&diff).is_err());
@@ -369,24 +426,34 @@ mod tests {
         assert!(changes.check(&diff).is_err(), "changes before a snapshot");
         changes.check(&full)?;
         changes.check(&diff)?;
-        changes.check(&batch(&[(Update, Buy, "9")], false)?)?;
+        changes.check(&at(batch(&[(Update, Buy, "9")], false)?, 3, 2))?;
         assert!(
-            changes.check(&batch(&[(Add, Buy, "8")], false)?).is_err(),
+            changes
+                .check(&at(batch(&[(Add, Buy, "8")], false)?, 4, 2))
+                .is_err(),
             "deeper than recorded"
         );
         let mut changes = Snapshots::changes(BTreeMap::from([(id, 2)]));
         changes.check(&full)?;
         assert!(
-            changes.check(&batch(&[(Add, Sell, "9")], false)?).is_err(),
+            changes
+                .check(&at(batch(&[(Add, Sell, "9")], false)?, 2, 1))
+                .is_err(),
             "crossed"
         );
         assert!(
-            changes.check(&batch(&[(Add, Buy, "9")], true)?).is_err(),
+            changes
+                .check(&at(batch(&[(Add, Buy, "9")], true)?, 2, 1))
+                .is_err(),
             "snapshot flag without Clear"
         );
         assert!(
             changes
-                .check(&batch(&[(Update, Buy, "10"), (Clear, Buy, "0")], false)?)
+                .check(&at(
+                    batch(&[(Update, Buy, "10"), (Clear, Buy, "0")], false)?,
+                    2,
+                    1
+                ))
                 .is_err()
         );
         let update_in_snapshot = batch(&[(Clear, Buy, "0"), (Update, Buy, "10")], true)?;
@@ -399,6 +466,77 @@ mod tests {
             row.flags &= !nt_dex_aster::common::F_SNAPSHOT;
         }
         changes.check(&unflagged)?;
+        changes.finish()
+    }
+
+    #[test]
+    fn changed_levels_must_follow_the_previous_batch_and_book() -> anyhow::Result<()> {
+        use BookAction::{Add, Clear, Delete, Update};
+        use OrderSide::{Buy, Sell};
+        let id: InstrumentId = "AAPL-USD.QFEX".parse()?;
+        let full = at(
+            batch(
+                &[(Clear, Buy, "0"), (Add, Buy, "10"), (Add, Sell, "12")],
+                true,
+            )?,
+            10,
+            10,
+        );
+        let rejected = |name: &str, book: OrderBookDeltas| -> anyhow::Result<()> {
+            let mut changes = Snapshots::changes(BTreeMap::from([(id, 0)]));
+            changes.check(&full)?;
+            changes.check(&at(batch(&[(Update, Buy, "10")], false)?, 12, 12))?;
+            anyhow::ensure!(changes.check(&book).is_err(), "accepted {name}");
+            Ok(())
+        };
+        rejected(
+            "stale sequence",
+            at(batch(&[(Update, Buy, "10")], false)?, 11, 12),
+        )?;
+        rejected(
+            "repeated sequence",
+            at(batch(&[(Update, Buy, "10")], false)?, 12, 12),
+        )?;
+        rejected(
+            "event time regression",
+            at(batch(&[(Update, Buy, "10")], false)?, 13, 11),
+        )?;
+        rejected(
+            "update of a missing level",
+            at(batch(&[(Update, Buy, "9")], false)?, 13, 12),
+        )?;
+        rejected(
+            "delete of a missing level",
+            at(batch(&[(Delete, Sell, "13")], false)?, 13, 12),
+        )?;
+        rejected(
+            "add of a present level",
+            at(batch(&[(Add, Buy, "10")], false)?, 13, 12),
+        )?;
+        rejected(
+            "update on the other side",
+            at(batch(&[(Update, Sell, "10")], false)?, 13, 12),
+        )?;
+
+        let mut changes = Snapshots::changes(BTreeMap::from([(id, 0)]));
+        changes.check(&full)?;
+        changes.check(&at(
+            batch(
+                &[(Delete, Buy, "10"), (Add, Buy, "10"), (Add, Buy, "9")],
+                false,
+            )?,
+            11,
+            10,
+        ))?;
+        changes.check(&at(
+            batch(
+                &[(Clear, Buy, "0"), (Add, Buy, "10"), (Add, Sell, "12")],
+                true,
+            )?,
+            5,
+            1,
+        ))?;
+        changes.check(&at(batch(&[(Delete, Sell, "12")], false)?, 6, 1))?;
         changes.finish()
     }
 }
