@@ -1,6 +1,7 @@
 //! Pure decoders for Ondo perpetual metadata, ticks, and replacement L2 books.
 //! BTC depth includes tenth-dollar prices despite its one-dollar order tick.
 //! Keep the numeric tick and widen the instrument precision for exact replay.
+//! Ondo depth carries no sequence, so the caller numbers each replacement book.
 
 use std::collections::{HashMap, HashSet};
 
@@ -269,6 +270,7 @@ impl WireBook<'_> {
     pub(crate) fn snapshot(
         &self,
         spec: TickSpec,
+        sequence: u64,
         received: UnixNanos,
         limit: u16,
     ) -> anyhow::Result<OrderBookDeltas> {
@@ -283,7 +285,7 @@ impl WireBook<'_> {
         );
         snapshot(
             spec.id,
-            0,
+            sequence,
             iso8601_to_unix_nanos(self.time)?,
             received,
             &self.bids,
@@ -388,8 +390,8 @@ mod tests {
         let [snapshot]: [WireBook<'_>; 1] =
             serde_json::from_str(frame.data.context("payload")?.get())?;
 
-        let book = snapshot.snapshot(spec, received, 0)?;
-        assert!(snapshot.snapshot(spec, received, 10).is_err());
+        let book = snapshot.snapshot(spec, 1, received, 0)?;
+        assert!(snapshot.snapshot(spec, 1, received, 10).is_err());
         assert_eq!(book.deltas.len(), 197);
         assert_eq!(spec.tick, "1".parse::<Price>().map_err(anyhow::Error::msg)?);
         let odd_price: Price = "51521.1".parse().map_err(anyhow::Error::msg)?;
@@ -434,7 +436,7 @@ mod tests {
                 Some(Channel::Depth) => {
                     for snapshot in serde_json::from_str::<Vec<WireBook<'_>>>(body)? {
                         let levels = snapshot.bids.len();
-                        let batch = snapshot.snapshot(spec, received, 10)?;
+                        let batch = snapshot.snapshot(spec, 1, received, 10)?;
                         assert_eq!(
                             batch.deltas.first().context("snapshot clear")?.action,
                             BookAction::Clear

@@ -1,5 +1,6 @@
 //! Single `TCP_NODELAY` socket with immediate dispatch and per-market trade recovery.
 //! Depth subscriptions serialize each market's acknowledged operations.
+//! Depth books are published as changed levels after a full snapshot; see `depth`.
 
 mod depth;
 
@@ -30,7 +31,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use self::depth::DepthSubscriptions;
+use self::depth::{Books, DepthSubscriptions};
 use crate::{
     config::OndoDataClientConfig,
     http::OndoHttpClient,
@@ -118,6 +119,7 @@ impl Stream {
     async fn run(self, first: Socket, mut demand: watch::Receiver<Demand>) {
         let mut socket = Some(first);
         let mut trades = HashMap::new();
+        let mut books = Books::default();
         let mut backoff = Duration::from_millis(250);
         loop {
             if self.cancel.is_cancelled() || self.sender.is_closed() {
@@ -134,7 +136,9 @@ impl Stream {
             let result = match next {
                 Ok(socket) => {
                     let opened = Instant::now();
-                    let result = self.serve(socket, &mut demand, &mut trades).await;
+                    let result = self
+                        .serve(socket, &mut demand, &mut trades, &mut books)
+                        .await;
                     if opened.elapsed() >= Duration::from_secs(self.config.heartbeat_secs) {
                         backoff = Duration::from_millis(250);
                     }
@@ -160,7 +164,9 @@ impl Stream {
         mut socket: Socket,
         demand: &mut watch::Receiver<Demand>,
         trades: &mut HashMap<InstrumentId, TradeState>,
+        books: &mut Books,
     ) -> anyhow::Result<()> {
+        books.new_connection();
         let mut current = demand.borrow_and_update().clone();
         trades.retain(|id, _| current.contains_key(&(Channel::Trades, *id)));
         let mut depth = DepthSubscriptions::default();
@@ -238,9 +244,8 @@ impl Stream {
                             match frame.kind {
                                 FrameKind::Pong => pong_deadline = None,
                                 FrameKind::Error => anyhow::bail!("Ondo control error: {:?}", frame.msg),
-                                FrameKind::Update => {
-                                    self.update(&frame, received, &current, &mut depth, trades, &mut recovery).inspect_err(|_| { self.config.quarantined.add(); })?;
-                                }
+                                FrameKind::Update if frame.channel == Some(Channel::Depth) => self.update_depth(frame.data, received, &current, &mut depth, books).inspect_err(|_| { self.config.quarantined.add(); })?,
+                                FrameKind::Update => self.update(&frame, received, &current, trades, &mut recovery).inspect_err(|_| { self.config.quarantined.add(); })?,
                                 FrameKind::Subscribed | FrameKind::Unsubscribed
                                     if frame.channel == Some(Channel::Depth) =>
                                 {
@@ -322,14 +327,10 @@ impl Stream {
         frame: &Frame<'_>,
         received: UnixNanos,
         current: &Demand,
-        depth: &mut DepthSubscriptions,
         trades: &mut HashMap<InstrumentId, TradeState>,
         recovery: &mut Recoveries,
     ) -> anyhow::Result<()> {
         let channel = frame.channel.context("Ondo update has no channel")?;
-        if channel == Channel::Depth {
-            return self.update_depth(frame.data, received, current, depth);
-        }
         let data = frame.data.context("Ondo update has no data")?;
         match channel {
             Channel::Trades => {
