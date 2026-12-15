@@ -4603,6 +4603,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "nt-dex-mosaiq"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "futures-util",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-execution",
+ "nautilus-live",
+ "nautilus-model",
+ "reqwest",
+ "rust_decimal",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "nt-dex-node"
 version = "0.1.0"
 dependencies = [
