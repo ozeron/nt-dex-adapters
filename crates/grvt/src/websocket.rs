@@ -22,9 +22,11 @@
 //!   trade snapshot recovers missed prints. Other subscriptions keep streaming.
 //! - Trade snapshot prints are held until the snapshot completes. If it leaves a hole (see
 //!   `TradeWatermark`), the hole is fetched from `trade_history` (up to `MAX_FILL` prints) and
-//!   published first; snapshot and live prints wait until then, so trades stay in id order. A
-//!   failed fill is logged and the held prints are published. A misfit trade snapshot payload is
-//!   logged with its raw frame and dropped; it still counts toward the declared snapshot.
+//!   published first. Recovered and held prints share the release timestamp so a replay cannot
+//!   see a held trade before recovery finishes. The socket emits them in trade ID order. A
+//!   failed fill is counted and the held prints are published. A misfit trade snapshot payload
+//!   counts toward the declared snapshot and invalidates the recording. A definition change
+//!   rewinds pending recovery to its original anchor and invalidates old REST completions.
 //! - A refresh hands the feed changed and delisted markets. The feed swaps the spec, publishes the
 //!   new definition, then resubscribes that market; a delisted market is unsubscribed.
 //! - More than `MAX_RESYNCS` resubscriptions of one subscription within `RESYNC_WINDOW`, an overdue
@@ -98,14 +100,6 @@ enum Effect {
     Fill(Key, u64, TradeHole),
 }
 
-fn publish(data: impl IntoIterator<Item = Data>) -> Vec<Effect> {
-    data.into_iter().map(Effect::Publish).collect()
-}
-
-fn trades(ticks: Vec<TradeTick>) -> Vec<Effect> {
-    publish(ticks.into_iter().map(Data::Trade))
-}
-
 impl Stream {
     fn idle_limit(self, io_timeout: Duration) -> Duration {
         match self {
@@ -139,26 +133,43 @@ fn channel(data: &Data) -> Option<Channel> {
 #[derive(Debug, Default)]
 struct Trades {
     watermark: TradeWatermark,
+    checkpoint: Option<TradeWatermark>,
+    losses: nt_dex_support::quality::Quarantined,
     held: Vec<TradeTick>,
     filling: bool,
 }
 
 impl Trades {
-    fn live(&mut self, key: parse::TradeKey, tick: TradeTick) -> Vec<TradeTick> {
+    fn live(&mut self, key: parse::TradeKey, tick: TradeTick) -> Option<TradeTick> {
         if !self.watermark.live(key, tick.ts_event) {
-            return Vec::new();
+            return None;
         }
         if self.filling {
             self.held.push(tick);
-            return Vec::new();
+            return None;
         }
-        vec![tick]
+        Some(tick)
+    }
+
+    fn subscribed(&mut self, at: UnixNanos) {
+        self.watermark.subscribed(at);
+        self.checkpoint
+            .get_or_insert_with(|| self.watermark.clone());
+    }
+
+    fn revised(&mut self) {
+        if let Some(previous) = self.checkpoint.take() {
+            self.watermark = previous;
+        }
+        self.held.clear();
+        self.filling = false;
     }
 
     fn complete(&mut self, key: Key, generation: u64) -> Vec<Effect> {
         let hole = self.watermark.complete();
         match hole {
             Some(hole) if self.filling => {
+                self.losses.gap();
                 log::warn!("GRVT {} trade hole {hole:?} opened during a fill", key.1);
                 Vec::new()
             }
@@ -167,8 +178,22 @@ impl Trades {
                 vec![Effect::Fill(key, generation, hole)]
             }
             None if self.filling => Vec::new(),
-            None => trades(std::mem::take(&mut self.held)),
+            None => self.release(Vec::new()),
         }
+    }
+
+    fn release(&mut self, recovered: Vec<TradeTick>) -> Vec<Effect> {
+        self.filling = false;
+        self.checkpoint = None;
+        let released = get_atomic_clock_realtime().get_time_ns();
+        recovered
+            .into_iter()
+            .chain(std::mem::take(&mut self.held))
+            .map(|mut tick| {
+                tick.ts_init = released;
+                Effect::Publish(Data::Trade(tick))
+            })
+            .collect()
     }
 
     fn filled(
@@ -177,37 +202,29 @@ impl Trades {
         hole: TradeHole,
         rows: anyhow::Result<Vec<TradeTick>>,
     ) -> Vec<Effect> {
-        self.filling = false;
-        let received = get_atomic_clock_realtime().get_time_ns();
-        let mut missed = match rows {
-            Ok(rows) => {
+        let missed = match rows {
+            Ok(mut rows) => {
                 if rows.len() >= MAX_FILL {
+                    self.losses.gap();
                     log::warn!("GRVT {id} trade hole {hole:?} exceeds {MAX_FILL} trades");
                 }
-                let missed: Vec<TradeTick> = rows
-                    .into_iter()
-                    .filter(|tick| {
-                        parse::trade_key(tick.trade_id.as_str())
-                            .is_ok_and(|key| hole.contains(key, tick.ts_event))
-                    })
-                    .map(|tick| TradeTick {
-                        ts_init: received,
-                        ..tick
-                    })
-                    .collect();
+                rows.retain(|tick| {
+                    parse::trade_key(tick.trade_id.as_str())
+                        .is_ok_and(|key| hole.contains(key, tick.ts_event))
+                });
                 log::info!(
                     "GRVT {id} recovered {} trades from trade_history",
-                    missed.len()
+                    rows.len()
                 );
-                missed
+                rows
             }
             Err(error) => {
+                self.losses.gap();
                 log::warn!("GRVT {id} trade hole {hole:?} not filled: {error:#}");
                 Vec::new()
             }
         };
-        missed.append(&mut self.held);
-        trades(missed)
+        self.release(missed)
     }
 }
 
@@ -232,10 +249,13 @@ struct Inbound<'a> {
 }
 
 impl State {
-    fn new(stream: Stream, generation: u64) -> Self {
+    fn new(stream: Stream, generation: u64, losses: &nt_dex_support::quality::Quarantined) -> Self {
         let kind = match stream {
             Stream::Book => Kind::Book(None),
-            Stream::Trade => Kind::Trade(Trades::default()),
+            Stream::Trade => Kind::Trade(Trades {
+                losses: losses.clone(),
+                ..Trades::default()
+            }),
             Stream::Mini => Kind::Mini(TopOfBook::default()),
             Stream::Ticker => Kind::Ticker(Funding::default()),
         };
@@ -247,7 +267,8 @@ impl State {
         frame: &Inbound<'_>,
         wants: impl Fn(Channel) -> bool,
         published: &mut HashMap<InstrumentId, u64>,
-    ) -> anyhow::Result<Vec<Effect>> {
+        out: &mut Vec<Effect>,
+    ) -> anyhow::Result<()> {
         let Inbound {
             feed,
             snapshot,
@@ -255,7 +276,7 @@ impl State {
             spec,
             received,
         } = *frame;
-        Ok(match &mut self.kind {
+        match &mut self.kind {
             Kind::Trade(state) => {
                 let trade: WireTrade = serde_json::from_str(feed)?;
                 let (key, tick) = (trade.key()?, trade.tick(spec, received)?);
@@ -263,19 +284,22 @@ impl State {
                     if state.watermark.offer(key, tick.ts_event) {
                         state.held.push(tick);
                     }
-                    Vec::new()
-                } else {
-                    trades(state.live(key, tick))
+                } else if let Some(tick) = state.live(key, tick) {
+                    out.push(Effect::Publish(Data::Trade(tick)));
                 }
             }
             Kind::Mini(top) => {
-                publish(top.apply(feed, snapshot.is_some(), spec, wants, received)?)
+                out.extend(
+                    top.apply(feed, snapshot.is_some(), spec, wants, received)?
+                        .into_iter()
+                        .map(Effect::Publish),
+                );
             }
-            Kind::Ticker(funding) => publish(
-                funding
-                    .apply(feed, snapshot.is_some(), spec, received)?
-                    .map(Data::FundingRate),
-            ),
+            Kind::Ticker(funding) => {
+                if let Some(rate) = funding.apply(feed, snapshot.is_some(), spec, received)? {
+                    out.push(Effect::Publish(Data::FundingRate(rate)));
+                }
+            }
             Kind::Book(book) => {
                 let wire: WireBook = serde_json::from_str(feed)?;
                 let deltas = if snapshot.is_some() {
@@ -291,7 +315,7 @@ impl State {
                     wire.update(spec, sequence, received)?
                 };
                 let Some(deltas) = deltas else {
-                    return Ok(Vec::new());
+                    return Ok(());
                 };
                 let book = book
                     .as_mut()
@@ -304,9 +328,10 @@ impl State {
                     );
                 }
                 published.insert(spec.id, deltas.sequence);
-                publish([Data::BookDeltas(Box::new(deltas))])
+                out.push(Effect::Publish(Data::BookDeltas(Box::new(deltas))));
             }
-        })
+        }
+        Ok(())
     }
 
     fn complete(&mut self, key: Key) -> Vec<Effect> {
@@ -325,6 +350,7 @@ struct Fill {
 }
 
 struct Streams {
+    revision: u64,
     states: HashMap<Key, State>,
     active: Wire,
     published: HashMap<InstrumentId, u64>,
@@ -334,6 +360,7 @@ struct Streams {
 impl Default for Streams {
     fn default() -> Self {
         Self {
+            revision: 0,
             states: HashMap::new(),
             active: Wire::new(),
             published: HashMap::new(),
@@ -343,6 +370,25 @@ impl Default for Streams {
 }
 
 impl Streams {
+    fn next_revision(&mut self) -> anyhow::Result<u64> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .context("GRVT revision overflow")?;
+        Ok(self.revision)
+    }
+
+    fn revised(&mut self, id: InstrumentId) -> anyhow::Result<()> {
+        let revision = self.next_revision()?;
+        if let Some(state) = self.states.get_mut(&(Stream::Trade, id))
+            && let Kind::Trade(trades) = &mut state.kind
+        {
+            state.generation = revision;
+            trades.revised();
+        }
+        Ok(())
+    }
+
     fn filled(&mut self, fill: Fill) -> Vec<Effect> {
         match self.states.get_mut(&fill.key) {
             Some(State {
@@ -529,9 +575,7 @@ impl Feed {
             ..
         }) = streams.states.get_mut(&key)
         {
-            trades
-                .watermark
-                .subscribed(get_atomic_clock_realtime().get_time_ns());
+            trades.subscribed(get_atomic_clock_realtime().get_time_ns());
         }
     }
 
@@ -560,10 +604,11 @@ impl Feed {
             conn.subscriptions.remove(key);
         }
         for key in &added {
+            let generation = streams.next_revision()?;
             streams
                 .states
                 .entry(*key)
-                .or_insert_with(|| State::new(key.0, wanted.get(key).copied().unwrap_or_default()));
+                .or_insert_with(|| State::new(key.0, generation, &self.config.quarantined));
         }
         for (method, keys) in [("unsubscribe", &stale), ("subscribe", &added)] {
             if fresh && method == "unsubscribe" {
@@ -628,13 +673,20 @@ impl Feed {
         let spec = self.instruments.get(key.1.symbol.as_str())?;
         let http = self.http.clone();
         let done = streams.fills.0.clone();
+        let cancel = self.cancel.clone();
         tokio::spawn(async move {
-            let rows = match spec {
-                Some(spec) => {
-                    http.trades(spec, Some(hole.from), Some(hole.before.1), Some(MAX_FILL))
-                        .await
+            let fetch = async {
+                match spec {
+                    Some(spec) => {
+                        http.trades(spec, Some(hole.from), Some(hole.before.1), Some(MAX_FILL))
+                            .await
+                    }
+                    None => Err(anyhow::anyhow!("GRVT {} was delisted", key.1)),
                 }
-                None => Err(anyhow::anyhow!("GRVT {} was delisted", key.1)),
+            };
+            let rows = tokio::select! {
+                () = cancel.cancelled() => return,
+                result = fetch => result,
             };
             drop(done.send(Fill {
                 key,
@@ -650,12 +702,12 @@ impl Feed {
         &self,
         ws: &mut Socket,
         demand: &Demand,
-        effects: Vec<Effect>,
+        effects: &mut Vec<Effect>,
         conn: &mut Connection,
         streams: &mut Streams,
     ) -> anyhow::Result<()> {
         let mut resynced = BTreeSet::new();
-        for effect in effects {
+        for effect in effects.drain(..) {
             match effect {
                 Effect::Publish(data) => {
                     let wanted = channel(&data).is_none_or(|channel| {
@@ -667,6 +719,7 @@ impl Feed {
                 }
                 Effect::Resync(key, reason) => {
                     if resynced.insert(key) {
+                        self.config.quarantined.reset();
                         self.resync(ws, key, &reason, conn, streams).await?;
                     }
                 }
@@ -694,13 +747,15 @@ impl Feed {
         let mut ping_id = 0_u64;
         let mut conn = Connection::default();
         while let Ok(update) = refresh.try_recv() {
-            self.apply(update)?;
+            for id in self.apply(update)? {
+                streams.revised(id)?;
+            }
         }
         let mut demand = rx.borrow_and_update().clone();
         self.sync(&mut ws, &demand, true, &mut conn, streams)
             .await?;
+        let mut effects = Vec::new();
         loop {
-            let mut effects = Vec::new();
             tokio::select! {
                 change = rx.changed() => {
                     if change.is_err() {
@@ -712,6 +767,7 @@ impl Feed {
                 Some(fill) = streams.fills.1.recv() => effects = streams.filled(fill),
                 Some(update) = refresh.recv() => {
                     let changed = self.apply(update)?;
+                    for &id in &changed { streams.revised(id)?; }
                     self.sync(&mut ws, &demand, false, &mut conn, streams).await?;
                     effects = changed
                         .iter()
@@ -734,7 +790,7 @@ impl Feed {
                 }
                 incoming = ws.next() => {
                     match incoming.context("GRVT stream closed")?? {
-                        Message::Text(text) => effects = self.frame(&text, &demand, &mut conn, streams)?,
+                        Message::Text(text) => self.frame(&text, &demand, &mut conn, streams, &mut effects)?,
                         Message::Pong(payload) if payload.as_ref() == ping_id.to_be_bytes() => awaiting_pong = false,
                         Message::Close(frame) => anyhow::bail!("GRVT closed connection: {frame:?}"),
                         Message::Ping(_) => timeout(io_timeout, ws.flush()).await??,
@@ -742,7 +798,7 @@ impl Feed {
                     }
                 }
             }
-            self.effects(&mut ws, &demand, effects, &mut conn, streams)
+            self.effects(&mut ws, &demand, &mut effects, &mut conn, streams)
                 .await?;
         }
     }
@@ -786,16 +842,18 @@ impl Feed {
         demand: &Demand,
         conn: &mut Connection,
         streams: &mut Streams,
-    ) -> anyhow::Result<Vec<Effect>> {
+        effects: &mut Vec<Effect>,
+    ) -> anyhow::Result<()> {
         let received = get_atomic_clock_realtime().get_time_ns();
         if self.config.debug_frames {
             log::debug!("GRVT raw: {text}");
         }
         let (stream, selector, sequence, prev, feed) = match parse::frame(text)? {
             parse::Frame::Subscribed { request, result } => {
-                return Self::reply(request, &result, conn, streams);
+                effects.extend(Self::reply(request, &result, conn, streams)?);
+                return Ok(());
             }
-            parse::Frame::Other => return Ok(Vec::new()),
+            parse::Frame::Other => return Ok(()),
             parse::Frame::Feed {
                 stream,
                 selector,
@@ -805,19 +863,20 @@ impl Feed {
             } => (stream, selector, sequence, prev, feed),
         };
         let Some(key) = key_of(stream, selector) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let Some(sub) = conn.subscriptions.get_mut(&key) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let snapshot = match sub.selector.step(sequence, prev) {
             Step::Skip => {
                 log::debug!("GRVT skipped {} {selector} {sequence}", stream.wire());
-                return Ok(Vec::new());
+                return Ok(());
             }
             Step::Gap => {
                 let reason = format!("sequence {sequence} with prev {prev} broke the chain");
-                return Ok(vec![Effect::Resync(key, reason)]);
+                effects.push(Effect::Resync(key, reason));
+                return Ok(());
             }
             Step::Snapshot { complete } => {
                 sub.progress = Instant::now();
@@ -845,25 +904,26 @@ impl Feed {
             received,
         };
         let wants = |channel: Channel| demand.contains_key(&(channel, spec.id));
-        let mut effects = match state.apply(&frame, wants, &mut streams.published) {
-            Ok(effects) => effects,
-            Err(error) if stream == Stream::Trade && snapshot.is_some() => {
+        if let Err(error) = state.apply(&frame, wants, &mut streams.published, effects) {
+            if self.config.quarantined.add() {
                 log::warn!(
-                    "GRVT {} {} snapshot message quarantined: {error:#}; raw={text}",
+                    "GRVT {} {} message quarantined: {error:#}",
                     stream.wire(),
                     spec.id
                 );
-                Vec::new()
             }
-            Err(error) => {
-                let reason = format!("{} frame rejected: {error:#}; raw={text}", stream.wire());
-                return Ok(vec![Effect::Resync(key, reason)]);
+            if stream != Stream::Trade || snapshot.is_none() {
+                effects.push(Effect::Resync(
+                    key,
+                    format!("{} frame rejected", stream.wire()),
+                ));
+                return Ok(());
             }
-        };
+        }
         if snapshot == Some(true) {
             effects.extend(state.complete(key));
         }
-        Ok(effects)
+        Ok(())
     }
 }
 
@@ -878,6 +938,56 @@ mod tests {
 
     const BTC: &str = "BTC_USDT_Perp";
     const ETH: &str = "ETH_USDT_Perp";
+
+    #[test]
+    fn revised_trade_definition_rejects_late_fill_and_reopens_recovery() -> anyhow::Result<()> {
+        let id = spec(BTC)?.id;
+        let key = (Stream::Trade, id);
+        let mut streams = Streams::default();
+        let old = streams.next_revision()?;
+        let losses = nt_dex_support::quality::Quarantined::default();
+        let mut state = State::new(Stream::Trade, old, &losses);
+        let Kind::Trade(trades) = &mut state.kind else {
+            anyhow::bail!("missing trade state")
+        };
+        trades.subscribed(100.into());
+        assert!(trades.watermark.offer((1, 1), 101.into()));
+        assert!(trades.watermark.offer((2, 1), 102.into()));
+        let mut pending = trades.complete(key, old);
+        let Some(Effect::Fill(_, _, hole)) = pending.pop() else {
+            anyhow::bail!("missing initial fill")
+        };
+        streams.states.insert(key, state);
+        streams.revised(id)?;
+        let revised = streams.states.get_mut(&key).context("no revised state")?;
+        assert_ne!(revised.generation, old);
+        let Kind::Trade(trades) = &mut revised.kind else {
+            anyhow::bail!("missing trade state")
+        };
+        trades.subscribed(103.into());
+        assert!(trades.watermark.offer((3, 1), 104.into()));
+        assert!(matches!(
+            trades.complete(key, revised.generation).first(),
+            Some(Effect::Fill(..))
+        ));
+        let previous_reply = Fill {
+            key,
+            generation: old,
+            hole,
+            rows: Err(anyhow::anyhow!("old reply")),
+        };
+        assert!(streams.filled(previous_reply).is_empty());
+        assert_eq!(losses.count(), 0);
+        let current = Fill {
+            key,
+            generation: streams.revision,
+            hole,
+            rows: Err(anyhow::anyhow!("current reply")),
+        };
+        assert!(streams.filled(current).is_empty());
+        assert_eq!(losses.totals().gaps, 1);
+        Ok(())
+    }
 
     fn specs() -> anyhow::Result<Specs> {
         let specs = Specs::default();
@@ -1052,10 +1162,18 @@ mod tests {
 
         async fn trades(&mut self, count: usize) -> anyhow::Result<Vec<String>> {
             let mut ids = Vec::new();
+            let mut last = UnixNanos::default();
             for _ in 0..count {
                 let Data::Trade(tick) = self.next().await? else {
                     anyhow::bail!("expected a trade")
                 };
+                assert!(
+                    tick.ts_init >= last,
+                    "trade {} would replay before its predecessor: {} < {last}",
+                    tick.trade_id,
+                    tick.ts_init
+                );
+                last = tick.ts_init;
                 ids.push(tick.trade_id.to_string());
             }
             Ok(ids)

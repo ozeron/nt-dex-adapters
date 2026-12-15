@@ -57,6 +57,7 @@ pub(crate) struct StatsClient {
     interval: Duration,
     pace: Arc<Mutex<Pace>>,
     debug_frames: bool,
+    quarantined: nt_dex_support::quality::Quarantined,
 }
 
 impl StatsClient {
@@ -83,6 +84,7 @@ impl StatsClient {
                 wait: Duration::ZERO,
             })),
             debug_frames: config.debug_frames,
+            quarantined: config.quarantined.clone(),
         })
     }
 
@@ -117,7 +119,9 @@ impl StatsClient {
             let mark = match result {
                 Ok(mark) => mark,
                 Err(error) => {
-                    log::warn!("Omni mark poll failed: {error}");
+                    if !matches!(error, StatsError::Parse(_)) || self.quarantined.add() {
+                        log::warn!("Omni mark poll failed: {error}");
+                    }
                     continue;
                 }
             };

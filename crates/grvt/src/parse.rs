@@ -19,13 +19,12 @@ use nautilus_model::{
     instruments::{CryptoPerpetual, InstrumentAny},
     types::{Currency, Money, Price, Quantity, fixed::FIXED_PRECISION},
 };
+use nt_dex_support::levels::{price, price_decimal, size, size_or_zero, snapshot};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
-use crate::common::{
-    increment, instrument_id, is_zero, nanos, percent_rate, price, reference_price, size,
-};
+use crate::common::{increment, instrument_id, nanos, percent_rate, reference_price};
 
 #[derive(Clone, Copy, Debug)]
 pub struct TickSpec {
@@ -266,7 +265,7 @@ pub(crate) fn frame(text: &str) -> anyhow::Result<Frame<'_>> {
     let message: Message = serde_json::from_str(text)?;
     anyhow::ensure!(
         message.error.is_none() && message.code.is_none(),
-        "GRVT request failed: {text}"
+        "GRVT request failed"
     );
     if let (Some(stream), Some(selector), Some(sequence), Some(prev), Some(feed)) = (
         message.stream,
@@ -324,8 +323,6 @@ pub(crate) struct WireBook<'a> {
 }
 
 #[expect(clippy::as_conversions, reason = "fieldless enum to its u8 repr")]
-const F_SNAPSHOT: u8 = RecordFlag::F_SNAPSHOT as u8;
-#[expect(clippy::as_conversions, reason = "fieldless enum to its u8 repr")]
 const F_LAST: u8 = RecordFlag::F_LAST as u8;
 
 impl WireBook<'_> {
@@ -345,48 +342,20 @@ impl WireBook<'_> {
         received: UnixNanos,
     ) -> anyhow::Result<OrderBookDeltas> {
         self.check(spec)?;
-        let event = nanos(self.event_time.0)?;
-        let mut deltas = Vec::with_capacity(self.levels().saturating_add(1));
-        let mut clear = OrderBookDelta::clear(spec.id, sequence, event, received);
-        clear.flags = F_SNAPSHOT;
-        deltas.push(clear);
-        for (side, levels) in [(OrderSide::Buy, &self.bids), (OrderSide::Sell, &self.asks)] {
-            let mut previous = None;
-            for level in levels {
-                let px = price(level.price.0, spec.tick)?;
-                anyhow::ensure!(
-                    previous.is_none_or(|old| if side == OrderSide::Buy {
-                        px < old
-                    } else {
-                        px > old
-                    }),
-                    "unordered GRVT snapshot for {}",
-                    spec.id
-                );
-                previous = Some(px);
-                let order = BookOrder::new(side, px, size(level.size.0, spec.size)?, 0);
-                deltas.push(OrderBookDelta::new_checked(
-                    spec.id,
-                    BookAction::Add,
-                    order,
-                    F_SNAPSHOT,
-                    sequence,
-                    event,
-                    received,
-                )?);
-            }
-        }
-        if let (Some(bid), Some(ask)) = (self.bids.first(), self.asks.first()) {
-            anyhow::ensure!(
-                price(bid.price.0, spec.tick)? < price(ask.price.0, spec.tick)?,
-                "crossed GRVT snapshot for {}",
-                spec.id
-            );
-        }
-        if let Some(last) = deltas.last_mut() {
-            last.flags |= F_LAST;
-        }
-        OrderBookDeltas::new_checked(spec.id, deltas)
+        snapshot(
+            spec.id,
+            sequence,
+            nanos(self.event_time.0)?,
+            received,
+            &self.bids,
+            &self.asks,
+            |level| {
+                Ok((
+                    price(level.price.0, spec.tick)?,
+                    size(level.size.0, spec.size)?,
+                ))
+            },
+        )
     }
 
     pub(crate) fn update(
@@ -401,10 +370,11 @@ impl WireBook<'_> {
         for (side, levels) in [(OrderSide::Buy, &self.bids), (OrderSide::Sell, &self.asks)] {
             for level in levels {
                 let px = price(level.price.0, spec.tick)?;
-                let (action, amount) = if is_zero(level.size.0)? {
-                    (BookAction::Delete, Quantity::zero(spec.size.precision))
+                let amount = size_or_zero(level.size.0, spec.size)?;
+                let action = if amount.is_zero() {
+                    BookAction::Delete
                 } else {
-                    (BookAction::Update, size(level.size.0, spec.size)?)
+                    BookAction::Update
                 };
                 deltas.push(OrderBookDelta::new_checked(
                     spec.id,
@@ -525,17 +495,22 @@ pub(crate) struct TopOfBook {
 }
 
 fn optional_price(value: &str, spec: TickSpec) -> anyhow::Result<Option<Price>> {
-    if value.is_empty() || is_zero(value)? {
+    if value.is_empty() {
         return Ok(None);
     }
-    price(value, spec.tick).map(Some)
+    let decimal = Decimal::from_str_exact(value)?;
+    if decimal.is_zero() {
+        return Ok(None);
+    }
+    price_decimal(decimal, spec.tick).map(Some)
 }
 
 fn optional_size(value: &str, spec: TickSpec) -> anyhow::Result<Option<Quantity>> {
-    if value.is_empty() || is_zero(value)? {
+    if value.is_empty() {
         return Ok(None);
     }
-    size(value, spec.size).map(Some)
+    let amount = size_or_zero(value, spec.size)?;
+    Ok((!amount.is_zero()).then_some(amount))
 }
 
 impl TopOfBook {
@@ -738,7 +713,12 @@ mod tests {
         let clear = snapshot.deltas.first().context("missing clear")?;
         assert_eq!(clear.action, BookAction::Clear);
         assert_eq!(snapshot.deltas.len(), book.levels() + 1);
-        assert!(snapshot.deltas.iter().all(|d| d.flags & F_SNAPSHOT != 0));
+        assert!(
+            snapshot
+                .deltas
+                .iter()
+                .all(|d| RecordFlag::F_SNAPSHOT.matches(d.flags))
+        );
         let mut deletes = 0;
         let mut last = latest;
         for (received, raw) in lines {

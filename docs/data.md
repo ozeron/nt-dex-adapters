@@ -43,7 +43,9 @@ Until a book has its first snapshot the catalog has nothing for it. Snapshots ar
 
 The snapshot deadline starts after rate admission (`book_snapshot_timeout_secs` defaults to 10). Zero disables that per-snapshot deadline. The REST timeout and shared NautilusTrader recovery budget still apply. When that budget is exhausted, recovery keeps retrying with a backoff that grows from one to fifteen minutes until a snapshot bridges or the book is unsubscribed.
 
-The adapter logs queued frame counts, estimated ingress bytes, age of the queue head, pending book bytes, and snapshot jobs. The recorder also logs the Nautilus runner's sampled event count, estimated inline queue bytes, and the maximum socket-to-actor age of mark prices in each reporting window. Mark age includes processing before dispatch. The runner's byte estimate excludes owned book payloads.
+Before decoding, `ingress_buffer_bytes` limits the queued payloads and frame descriptors to 64 MiB by default. This is separate from pending book buffers and excludes allocator overhead, transport buffers and downstream queues. A frame that exceeds the remaining budget counts as a drop, cancels the session and invalidates the recording. Reconnect explicitly and restore subscriptions to start again.
+
+The adapter logs queued frame counts, accounted ingress bytes, monotonic age of the queue head, pending book bytes, and snapshot jobs. The recorder also logs the Nautilus runner's sampled event count, estimated inline queue bytes, and the maximum socket-to-actor age of mark prices in each reporting window. Mark age includes processing before dispatch. The runner's byte estimate excludes owned book payloads.
 
 ### Recognising a resync in the catalog
 
@@ -99,7 +101,7 @@ Intervals vary by symbol: `fundingInfo` listed 105 symbols at 1 h, 3 at 2 h, 360
 
 Trades come from the venue's individual trade stream `<symbol>@trade`: one `TradeTick` per fill, not per aggregate.
 
-- `trade_id` is the venue's trade id, which is consecutive per symbol. A repeated id is dropped. A jump in ids is logged as a warning with the number of trades missed; the gap is not recorded in the catalog.
+- `trade_id` is the venue's trade id, which is consecutive per symbol. A repeated id is dropped. A jump counts as an unfilled gap and invalidates the recording. Sampled warnings include the number of missed trades. The catalog has no gap row.
 - `aggressor_side` comes from the venue's buyer-is-maker flag: buyer is maker means the aggressor sold.
 - The stream also carries a type field (`X`, `MARKET` on every trade observed on 2026-11-22). It is not stored, and every trade is published whatever its value, as the built-in Binance client does. Whether liquidation or ADL fills appear with another value was not checked.
 - In a 40-second comparison each individual trade matched one aggregate trade, and the aggregate usually arrived about 150 ms after it.
@@ -114,10 +116,14 @@ Trades come from the venue's individual trade stream `<symbol>@trade`: one `Trad
 | Book snapshot | Snapshot's `T` | Local clock when the snapshot response was processed |
 | Quote | `T` | Frame receipt |
 | Mark, index, funding (stream) | `E` | Frame receipt |
-| Funding (settled, requested) | `fundingTime` | Local clock when the response was parsed |
+| Trade (stream) | Trade time `T` | Frame receipt |
+| Trade (requested) | Trade time `time` | Trade time `time` |
+| Funding (settled, requested) | `fundingTime` | `fundingTime` |
 | Instrument | Load time | Load time |
 
-`ts_init` is taken as the frame leaves the socket (`websocket/pool.rs`), before parsing or queueing, so a busy consumer does not delay it. It comes from this machine's clock; its offset from the venue's was not measured. Measured on BTCUSDT, receive time minus `T` was 35 ms at the median and 148 ms at the 99th percentile.
+NautilusTrader RC9 trims requested history by each row's `ts_init`. Requested trades and settled funding use event time for that field so a response fetched later still includes events within the requested bounds. The response carries the completion time. Do not infer receipt latency or tradable availability from historical rows.
+
+For live frames, `ts_init` is taken as the frame leaves the socket (`websocket/pool.rs`), before parsing or queueing, so a busy consumer does not delay it. It comes from this machine's clock; its offset from the venue's was not measured. Measured on BTCUSDT, receive time minus `T` was 35 ms at the median and 148 ms at the 99th percentile.
 
 Diffs held while a snapshot was pending get `ts_init` of the snapshot, so for those rows `ts_init` is later than receipt, by up to the snapshot wait. For a backtest ordered by `ts_init`, those rows appear at the snapshot time. The catalog requires non-decreasing `ts_init`, which is why those rows are restamped.
 
@@ -134,7 +140,7 @@ Loaded from `GET /fapi/v1/exchangeInfo`. Only symbols with status `TRADING` and 
 - One collector, one network path. A gap in this collector is a gap in the data.
 - The recorder keeps no raw frames. `debug_frames` logs frames at debug level, and the recorder's log level is info.
 - No liquidations or open interest.
-- Gaps are logged, not stored in the catalog. A book gap shows only as a later `Clear`; missed trades are counted in the log.
+- Recording fails on counted rejects, unfilled gaps or drops. A book resync alone is diagnostic and appears as a later `Clear`. Zero loss counters cannot establish completeness across disconnects.
 - `record --all` takes the instrument list at start. Instruments listed later are not subscribed.
 - Full-day catalog replay and reconciliation against venue statistics are pending.
 - Book levels beyond the snapshot window are incomplete (see above).

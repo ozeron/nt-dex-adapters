@@ -217,7 +217,7 @@ impl Stream {
                                     self.publish_trade(tick, state)?;
                                 }
                             }
-                            Err(error) => log::error!("Ondo trade coverage gap for {id}: {error:#}"),
+                            Err(error) => { if self.config.quarantined.gap() { log::error!("Ondo trade coverage gap for {id}: {error:#}"); } },
                         }
                         for tick in pending.live {
                             self.publish_trade(tick, state)?;
@@ -234,12 +234,12 @@ impl Stream {
                             if self.config.debug_frames {
                                 log::debug!("Ondo WS received_ns={} body={text}", received.as_u64());
                             }
-                            let frame: Frame<'_> = serde_json::from_slice(text.as_bytes())?;
+                            let frame: Frame<'_> = serde_json::from_slice(text.as_bytes()).inspect_err(|_| { self.config.quarantined.add(); })?;
                             match frame.kind {
                                 FrameKind::Pong => pong_deadline = None,
                                 FrameKind::Error => anyhow::bail!("Ondo control error: {:?}", frame.msg),
                                 FrameKind::Update => {
-                                    self.update(&frame, received, &current, &mut depth, trades, &mut recovery)?;
+                                    self.update(&frame, received, &current, &mut depth, trades, &mut recovery).inspect_err(|_| { self.config.quarantined.add(); })?;
                                 }
                                 FrameKind::Subscribed | FrameKind::Unsubscribed
                                     if frame.channel == Some(Channel::Depth) =>

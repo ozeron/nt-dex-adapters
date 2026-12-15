@@ -1,5 +1,5 @@
 //! Nautilus lifecycle, REST requests and live subscription demand for public GRVT data.
-//! `book.d` always streams full depth, so a requested depth only bounds REST snapshots.
+//! `book.d` supplies the full book for managed snapshots. Direct deltas require no depth limit.
 //! Instrument requests return fresh listings. New listings become subscribable at once. Changed
 //! and delisted markets are handed to the live feed, which swaps the spec, publishes the new
 //! definition and only then resubscribes that market, so no data decoded with a new spec precedes
@@ -11,43 +11,35 @@
 //! than dropped. External bars are only available through `request_bars`.
 
 use std::{
-    collections::{HashMap, HashSet, btree_map::Entry},
+    collections::{HashMap, HashSet},
     num::NonZeroUsize,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
 };
 
 use anyhow::Context;
-use jiff::Timestamp;
 use nautilus_common::{
     clients::DataClient,
     live::{get_runtime, runner::try_get_data_event_sender, sender::EventSender},
     messages::{
         DataEvent,
         data::{
-            BarsResponse, BookResponse, DataRequestFailed, DataResponse, FundingRatesResponse,
-            InstrumentResponse, InstrumentsResponse, RequestBars, RequestBookSnapshot,
-            RequestFundingRates, RequestInstrument, RequestInstruments, RequestTrades,
-            SubscribeBars, SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices,
-            SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades, TradesResponse,
-            UnsubscribeBookDeltas, UnsubscribeFundingRates, UnsubscribeIndexPrices,
-            UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
+            BarsResponse, BookResponse, DataResponse, FundingRatesResponse, InstrumentResponse,
+            InstrumentsResponse, RequestBars, RequestBookSnapshot, RequestFundingRates,
+            RequestInstrument, RequestInstruments, RequestTrades, SubscribeBars,
+            SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices, SubscribeMarkPrices,
+            SubscribeQuotes, SubscribeTrades, TradesResponse, UnsubscribeBookDeltas,
+            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeMarkPrices,
+            UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
-use nautilus_core::{
-    UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
-};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
 };
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
-    time::timeout,
-};
+use nt_dex_support::requests::{self, bounds, submit};
+use nt_dex_support::session::Tasks;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -62,17 +54,9 @@ use crate::{
 #[derive(Debug)]
 struct Session {
     demand: watch::Sender<Demand>,
-    generation: AtomicU64,
+    generation: u64,
     refresh: mpsc::UnboundedSender<Refresh>,
-    cancel: CancellationToken,
-    task: JoinHandle<()>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        self.task.abort();
-    }
+    tasks: Tasks,
 }
 
 #[derive(Debug)]
@@ -101,7 +85,7 @@ impl GrvtDataClient {
     fn session(&self) -> anyhow::Result<&Session> {
         self.session
             .as_ref()
-            .filter(|s| !s.task.is_finished() && !s.cancel.is_cancelled())
+            .filter(|s| s.tasks.running())
             .context("GRVT data client is disconnected")
     }
 
@@ -109,26 +93,26 @@ impl GrvtDataClient {
         lookup(&self.specs, id)
     }
 
-    fn add_demand(&self, ids: &[InstrumentId], kind: Channel) -> anyhow::Result<()> {
+    fn add_demand(&mut self, ids: &[InstrumentId], kind: Channel) -> anyhow::Result<()> {
         anyhow::ensure!(!ids.is_empty(), "GRVT subscription has no instruments");
         for &id in ids {
             self.spec(id)?;
         }
-        let session = self.session()?;
+        let session = self
+            .session
+            .as_mut()
+            .filter(|s| s.tasks.running())
+            .context("GRVT data client is disconnected")?;
+        session.generation = session
+            .generation
+            .checked_add(1)
+            .context("GRVT subscription generation overflow")?;
         session.demand.send_if_modified(|current| {
-            let mut added = false;
+            let before = current.len();
             for &id in ids {
-                if let Entry::Vacant(slot) = current.entry((kind, id)) {
-                    slot.insert(
-                        session
-                            .generation
-                            .fetch_add(1, Ordering::Relaxed)
-                            .wrapping_add(1),
-                    );
-                    added = true;
-                }
+                current.entry((kind, id)).or_insert(session.generation);
             }
-            added
+            before != current.len()
         });
         Ok(())
     }
@@ -148,33 +132,16 @@ impl GrvtDataClient {
         Ok(())
     }
 
-    fn response<F, Fut>(&self, request_id: UUID4, run: F) -> anyhow::Result<()>
+    fn response<Fut>(
+        &self,
+        request_id: UUID4,
+        run: impl FnOnce(GrvtHttpClient) -> Fut + Send + 'static,
+    ) -> anyhow::Result<()>
     where
-        F: FnOnce(GrvtHttpClient) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<DataResponse>> + Send,
     {
-        let cancel = self.session()?.cancel.clone();
-        let http = self.http.clone();
-        let sender = self.sender.clone();
-        get_runtime().spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(anyhow::anyhow!("GRVT session disconnected")),
-                result = run(http) => result,
-            };
-            let event = match result {
-                Ok(response) => DataEvent::Response(response),
-                Err(error) => DataEvent::RequestFailed(DataRequestFailed {
-                    request_id,
-                    reason: format!("{error:#}"),
-                    response: None,
-                }),
-            };
-            if let Err(error) = sender.send(event) {
-                log::warn!("could not deliver GRVT request {request_id}: {error}");
-            }
-        });
-        Ok(())
+        let cancel = self.session()?.tasks.cancel.clone();
+        submit(request_id, &self.sender, cancel, &self.http, run)
     }
 
     fn definitions(
@@ -212,12 +179,9 @@ impl GrvtDataClient {
 }
 
 fn same_spec(a: &TickSpec, b: &TickSpec) -> bool {
-    a.tick == b.tick
-        && a.tick.precision == b.tick.precision
-        && a.size == b.size
-        && a.size.precision == b.size.precision
-        && a.min_size == b.min_size
-        && a.min_size.precision == b.min_size.precision
+    nt_dex_support::instruments::same_price(a.tick, b.tick)
+        && nt_dex_support::instruments::same_size(a.size, b.size)
+        && nt_dex_support::instruments::same_size(a.min_size, b.min_size)
         && a.funding_minutes == b.funding_minutes
 }
 
@@ -247,15 +211,6 @@ fn merge(current: &mut HashMap<String, TickSpec>, listings: &[Listing]) -> Refre
     update
 }
 
-type Bounds = (Option<UnixNanos>, Option<UnixNanos>);
-
-fn bounds(start: Option<Timestamp>, end: Option<Timestamp>) -> anyhow::Result<Bounds> {
-    Ok((
-        start.map(try_datetime_to_unix_nanos).transpose()?,
-        end.map(try_datetime_to_unix_nanos).transpose()?,
-    ))
-}
-
 fn lookup(specs: &Specs, id: InstrumentId) -> anyhow::Result<TickSpec> {
     anyhow::ensure!(id.venue == venue(), "{id} is not a GRVT instrument");
     specs
@@ -269,6 +224,16 @@ fn now() -> UnixNanos {
 
 #[async_trait::async_trait(?Send)]
 impl DataClient for GrvtDataClient {
+    nt_dex_support::unsupported_subscriptions!(
+        subscribe: SubscribeCustomData,
+        subscribe_instruments: SubscribeInstruments,
+        subscribe_instrument: SubscribeInstrument,
+        subscribe_book_depth: SubscribeBookDepth,
+        subscribe_instrument_status: SubscribeInstrumentStatus,
+        subscribe_instrument_close: SubscribeInstrumentClose,
+        subscribe_option_greeks: SubscribeOptionGreeks,
+    );
+
     fn client_id(&self) -> ClientId {
         self.client_id
     }
@@ -283,7 +248,7 @@ impl DataClient for GrvtDataClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(session) = &self.session {
-            session.cancel.cancel();
+            session.tasks.cancel.cancel();
         }
         self.specs = Specs::default();
         Ok(())
@@ -338,20 +303,17 @@ impl DataClient for GrvtDataClient {
         self.specs = specs;
         self.session = Some(Session {
             demand,
-            generation: AtomicU64::new(0),
+            generation: 0,
             refresh,
-            cancel,
-            task: get_runtime().spawn(task),
+            tasks: Tasks::new(cancel, get_runtime().spawn(task), None),
         });
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.stop()?;
-        if let Some(mut session) = self.session.take()
-            && let Ok(join) = timeout(Duration::from_secs(2), &mut session.task).await
-        {
-            join?;
+        if let Some(session) = self.session.take() {
+            session.tasks.shutdown().await?;
         }
         Ok(())
     }
@@ -397,13 +359,7 @@ impl DataClient for GrvtDataClient {
     }
 
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            cmd.book_type == BookType::L2_MBP,
-            "GRVT depth requires L2 MBP"
-        );
-        if let Some(depth) = cmd.depth {
-            log::info!("GRVT book.d streams full depth; requested depth {depth} is ignored");
-        }
+        nt_dex_support::subscriptions::require_full_book(&cmd)?;
         self.add_demand(&cmd.instrument_ids, Channel::Depth)
     }
 
@@ -419,20 +375,10 @@ impl DataClient for GrvtDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        let client = request.client_id.unwrap_or(self.client_id);
-        let (start, end) = bounds(request.start, request.end)?;
-        self.definitions(request.request_id, move |instruments, received| {
-            Ok(DataResponse::Instruments(InstrumentsResponse::new(
-                request.request_id,
-                client,
-                venue(),
-                instruments,
-                start,
-                end,
-                received,
-                request.params,
-            )))
-        })
+        self.definitions(
+            request.request_id,
+            requests::instruments(request, self.client_id, venue())?,
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
@@ -629,18 +575,11 @@ mod tests {
     }
 
     #[test]
-    fn other_venues_and_pre_epoch_bounds_are_rejected() -> anyhow::Result<()> {
+    fn other_venues_are_rejected() -> anyhow::Result<()> {
         let specs = Specs::default();
         merge_specs(&specs, &listings()?)?;
         assert!(lookup(&specs, "BTC_USDT_Perp.GRVT".parse()?).is_ok());
         assert!(lookup(&specs, "BTC_USDT_Perp.OTHER".parse()?).is_err());
-        let epoch = UnixNanos::default();
-        assert_eq!(bounds(None, None)?, (None, None));
-        assert_eq!(
-            bounds(Some("1970-01-01T00:00:00Z".parse()?), None)?,
-            (Some(epoch), None)
-        );
-        assert!(bounds(None, Some("1969-12-31T23:59:59Z".parse()?)).is_err());
         Ok(())
     }
 }

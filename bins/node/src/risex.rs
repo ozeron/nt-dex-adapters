@@ -16,7 +16,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -25,22 +24,18 @@ use std::{
 };
 
 use anyhow::Context;
-use log::LevelFilter;
 use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
-    enums::Environment,
-    logging::logger::LoggerConfig,
     nautilus_actor,
 };
 use nautilus_core::UnixNanos;
-use nautilus_live::node::LiveNode;
 use nautilus_model::{
     data::{
         Bar, BarType, CustomData, Data, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
         MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
     },
     enums::{BookAction, BookType},
-    identifiers::{ClientId, InstrumentId, TraderId},
+    identifiers::{ClientId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
 };
@@ -248,55 +243,21 @@ fn record_args(
 pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
     let (ids, config, duration) = record_args(args)?;
     let dir = dir.trim_end_matches('/');
-    anyhow::ensure!(!dir.is_empty(), "give a dedicated RISEx catalog path");
-    let staging = format!("{dir}.staging");
-    anyhow::ensure!(
-        !Path::new(&staging).exists(),
-        "staging directory already exists"
-    );
-    crate::ondo::fresh_directory(dir)?;
-    crate::ondo::fresh_directory(&staging)?;
-    let streaming = crate::record::streaming_config(dir, Duration::from_mins(15), &staging)?;
-    let logging = LoggerConfig {
-        stdout_level: if config.debug_frames {
-            LevelFilter::Debug
-        } else {
-            LevelFilter::Info
-        },
-        ..Default::default()
-    };
-    let mut node = LiveNode::builder(TraderId::from("RISEX-RECORDER-001"), Environment::Live)?
-        .with_logging(logging)
-        .with_delay_post_stop_secs(2)
-        .with_streaming_config(streaming)
-        .add_data_client(
-            Some(RISEX.to_owned()),
-            Box::new(RisexDataClientFactory),
-            Box::new(config),
-        )?
-        .build()?;
+    let streaming = crate::record::fresh_streaming(dir)?;
+    let quarantined = config.quarantined.clone();
+    let mut node = crate::record::node(
+        "RISEX-RECORDER-001",
+        streaming,
+        config.debug_frames,
+        Box::new(RisexDataClientFactory),
+        Box::new(config),
+    )?;
     let counts = Arc::new(Counts::default());
     node.add_actor(Feeds::new(
         ids.iter().copied().collect(),
         Arc::clone(&counts),
     )?)?;
-    let handle = node.handle();
-    let stop = duration.map(|d| {
-        tokio::spawn(async move {
-            tokio::time::sleep(d).await;
-            handle.stop();
-        })
-    });
-    let result = node.run().await;
-    if let Some(stop) = stop {
-        stop.abort();
-    }
-    node.dispose();
-    result?;
-    anyhow::ensure!(
-        crate::record::staged_files(Path::new(&staging))?.is_empty(),
-        "unpromoted RISEx files"
-    );
+    crate::record::run(&mut node, dir, duration, &quarantined).await?;
     log::info!("Live actor saw {}", describe(counts.get()));
     let (books, _) = batches(crate::open_catalog(dir).order_book_deltas(None, None, None)?)?;
     windows(&books, &ids)?;
@@ -427,7 +388,8 @@ pub(crate) async fn replay(dir: &str, args: &[&str]) -> anyhow::Result<()> {
         .chain(interest)
         .chain(revisions)
         .collect();
-    let mut engine = crate::ondo::replay_engine(RISEX, true, &instruments, data)?;
+    let mut engine = crate::replay::engine(RISEX, BookType::L2_MBP, &instruments)?;
+    engine.add_data(data, None, true, true)?;
     let counts = Arc::new(Counts::default());
     engine.add_actor(Feeds::new(
         ids.iter().copied().collect(),
@@ -738,7 +700,8 @@ mod tests {
             id,
             vec![clear, add],
         ))));
-        let mut engine = crate::ondo::replay_engine(RISEX, true, &seeds, data)?;
+        let mut engine = crate::replay::engine(RISEX, BookType::L2_MBP, &seeds)?;
+        engine.add_data(data, None, true, true)?;
         engine.run(None, None, None, false)?;
         assert!(definitions(Vec::new(), &ids).is_err());
         Ok(())

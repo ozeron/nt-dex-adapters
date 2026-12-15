@@ -660,13 +660,7 @@ pub(crate) async fn record(dir: &str, args: &[&str]) -> anyhow::Result<()> {
     let (ids, config, duration) = record_options(args).await?;
     let dir = dir.trim_end_matches('/');
     let staging = format!("{dir}.staging");
-    anyhow::ensure!(
-        !Path::new(&staging).exists(),
-        "staging directory already exists"
-    );
-    crate::ondo::fresh_directory(dir)?;
-    crate::ondo::fresh_directory(&staging)?;
-    let streaming = crate::record::streaming_config(dir, Duration::from_mins(15), &staging)?;
+    let streaming = crate::record::fresh_streaming(dir)?;
     let logging = LoggerConfig {
         stdout_level: if config.debug_frames {
             LevelFilter::Debug

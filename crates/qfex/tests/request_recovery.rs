@@ -1,4 +1,4 @@
-//! Mock venue coverage for missing books and changed instrument definitions.
+//! Mock venue coverage for history bounds, missing books and changed instrument definitions.
 
 use anyhow::Context;
 use futures_util::StreamExt;
@@ -7,11 +7,13 @@ use nautilus_common::{
     live::{runner::replace_data_event_sender, sender::EventSender},
     messages::{
         DataEvent,
-        data::{DataResponse, RequestBookSnapshot, RequestInstruments},
+        data::{
+            DataResponse, RequestBars, RequestBookSnapshot, RequestFundingRates, RequestInstruments,
+        },
     },
 };
 use nautilus_core::{UUID4, UnixNanos};
-use nautilus_model::identifiers::ClientId;
+use nautilus_model::{data::BarType, identifiers::ClientId};
 use nt_dex_qfex::{config::QfexDataClientConfig, data::QfexDataClient, instrument_id};
 use serde::Deserialize;
 use std::time::Duration;
@@ -39,6 +41,56 @@ async fn terminal(receiver: &mut mpsc::UnboundedReceiver<DataEvent>) -> anyhow::
     .await?
 }
 
+async fn bounded_history(
+    client: &QfexDataClient,
+    receiver: &mut mpsc::UnboundedReceiver<DataEvent>,
+) -> anyhow::Result<()> {
+    let bar: BarType = "US500-USD.QFEX-1-MINUTE-LAST-EXTERNAL".parse()?;
+    let utc = |ns: u64| Some(UnixNanos::from(ns).to_datetime_utc());
+    let bars = UUID4::new();
+    client.request_bars(RequestBars::new(
+        bar,
+        utc(1_795_600_860_000_000_000),
+        utc(1_795_600_920_000_000_000),
+        None,
+        None,
+        bars,
+        UnixNanos::default(),
+        None,
+    ))?;
+    let DataEvent::Response(mut response) = terminal(receiver).await? else {
+        anyhow::bail!("expected bars")
+    };
+    response.trim_to_bounds();
+    let DataResponse::Bars(response) = response else {
+        anyhow::bail!("expected bars")
+    };
+    assert_eq!(response.correlation_id, bars);
+    assert_eq!(response.data.len(), 2);
+
+    let funding = UUID4::new();
+    client.request_funding_rates(RequestFundingRates::new(
+        bar.instrument_id(),
+        utc(1_795_600_800_000_000_000),
+        utc(1_795_604_400_000_000_000),
+        None,
+        None,
+        funding,
+        UnixNanos::default(),
+        None,
+    ))?;
+    let DataEvent::Response(mut response) = terminal(receiver).await? else {
+        anyhow::bail!("expected rates")
+    };
+    response.trim_to_bounds();
+    let DataResponse::FundingRates(response) = response else {
+        anyhow::bail!("expected rates")
+    };
+    assert_eq!(response.correlation_id, funding);
+    assert_eq!(response.data.len(), 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn missing_book_and_changed_tick_complete_requests_and_reconnect() -> anyhow::Result<()> {
     let http = TcpListener::bind("127.0.0.1:0").await?;
@@ -51,11 +103,15 @@ async fn missing_book_and_changed_tick_complete_requests_and_reconnect() -> anyh
     let server = tokio::spawn(async move {
         let fixture: Fixture =
             serde_json::from_str(include_str!("../test_data/refdata-US500-USD.jsonl"))?;
+        let bars: Fixture = serde_json::from_str(include_str!("../test_data/rest-candles.jsonl"))?;
+        let rates: Fixture = serde_json::from_str(include_str!("../test_data/rest-funding.jsonl"))?;
         let mut changed: serde_json::Value = serde_json::from_str(&fixture.raw)?;
         changed["data"][0]["tick_size"] = "0.0001".into();
         let updated = changed.to_string();
         for (path, status, body) in [
             ("/refdata", "200 OK", fixture.raw.as_str()),
+            ("/candles/US500-USD", "200 OK", &bars.raw),
+            ("/funding/US500-USD", "200 OK", &rates.raw),
             ("/md/orderbook/US500-USD", "404 Not Found", "{}"),
             ("/refdata", "200 OK", &updated),
             ("/refdata", "200 OK", &updated),
@@ -83,6 +139,7 @@ async fn missing_book_and_changed_tick_complete_requests_and_reconnect() -> anyh
     let client_id = ClientId::from("QFEX");
     let mut client = QfexDataClient::new(client_id, &config)?;
     client.connect().await?;
+    bounded_history(&client, &mut receiver).await?;
     let id = instrument_id("US500-USD")?;
     let book = UUID4::new();
     client.request_book_snapshot(RequestBookSnapshot::new(

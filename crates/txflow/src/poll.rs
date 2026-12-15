@@ -63,6 +63,7 @@ pub(crate) struct Poller {
     pub(crate) sender: EventSender<DataEvent>,
     pub(crate) status_every: Duration,
     pub(crate) stamps: Stamps,
+    pub(crate) losses: crate::Quarantined,
 }
 
 struct BarMark {
@@ -232,10 +233,12 @@ impl Poller {
                     waiting = true;
                     break;
                 }
-                log::warn!(
-                    "TxFlow returned no {bar_type} candle opening at {} ms; skipping it",
-                    mark.next_open
-                );
+                if self.losses.gap() {
+                    log::warn!(
+                        "TxFlow missing {bar_type} candle opening at {} ms",
+                        mark.next_open
+                    );
+                }
             }
             if !still() {
                 return;
@@ -248,10 +251,12 @@ impl Poller {
             if mark.gap_tries < GAP_TRIES {
                 mark.gap_tries = mark.gap_tries.saturating_add(1);
             } else {
-                log::warn!(
-                    "TxFlow returned no {bar_type} candle opening at {} ms; skipping it",
-                    mark.next_open
-                );
+                if self.losses.gap() {
+                    log::warn!(
+                        "TxFlow missing {bar_type} candle opening at {} ms",
+                        mark.next_open
+                    );
+                }
                 mark.gap_tries = 0;
                 mark.next_open = mark.next_open.saturating_add(length);
             }
@@ -261,6 +266,7 @@ impl Poller {
 
     fn emit(&self, data: Data) {
         if let Err(error) = self.sender.send(DataEvent::Data(self.stamps.data(data))) {
+            self.losses.dropped();
             log::debug!("TxFlow poll result dropped: {error}");
         }
     }
@@ -359,6 +365,7 @@ mod tests {
             sender: EventSender::from(tx),
             status_every: Duration::from_millis(10),
             stamps: Stamps::default(),
+            losses: crate::Quarantined::default(),
         };
         let bar_type: BarType = "BTC-USDC.TXFLOW-1-MINUTE-LAST-EXTERNAL"
             .parse()
@@ -429,6 +436,7 @@ mod tests {
             sender: EventSender::from(tx),
             status_every: Duration::from_secs(60),
             stamps: Stamps::default(),
+            losses: crate::Quarantined::default(),
         };
         let bar_type: BarType = "BTC-USDC.TXFLOW-1-MINUTE-LAST-EXTERNAL"
             .parse()
@@ -449,6 +457,7 @@ mod tests {
             poller.poll_bars(bar_type, &mut mark, &rx, &cancel).await;
             opens.push(mark.next_open);
         }
+        assert_eq!(poller.losses.totals().gaps, 1);
         assert_eq!(opens, [60_000, 60_000, 60_000, 180_000].map(|o| base + o));
         let mut closes = Vec::new();
         while let Ok(Some(DataEvent::Data(Data::Bar(bar)))) =
@@ -484,6 +493,7 @@ mod tests {
             sender: EventSender::from(tx),
             status_every: Duration::from_secs(60),
             stamps: Stamps::default(),
+            losses: crate::Quarantined::default(),
         };
         Ok((poller, events, spec))
     }
@@ -535,6 +545,7 @@ mod tests {
             poller.advance(bar_type, &mut mark, 60_000, Vec::new(), || true);
             opens.push(mark.next_open);
         }
+        assert_eq!(poller.losses.totals().gaps, 1);
         assert_eq!(opens, [60_000, 60_000, 60_000, 120_000]);
         assert_eq!(drain(&mut events), Vec::<Data>::new());
         Ok(())

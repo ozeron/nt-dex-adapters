@@ -1,4 +1,4 @@
-//! Live recording: an Aster data client in a `LiveNode` whose streaming
+//! Shared live recording lifecycle and the Aster recorder. The streaming
 //! writer stages everything on the message bus as Feather files and promotes
 //! them into a Parquet catalog.
 
@@ -18,6 +18,7 @@ use log::LevelFilter;
 use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
     enums::Environment,
+    factories::{ClientConfig, DataClientFactory},
     live::dispatch::DispatchMessage,
     logging::logger::LoggerConfig,
     messages::DataEvent,
@@ -40,6 +41,7 @@ use nt_dex_aster::{
     factories::AsterDataClientFactory,
     http::client::AsterHttpClient,
 };
+use nt_dex_support::quality::Quarantined;
 
 #[derive(Debug)]
 pub(crate) struct RecordOptions {
@@ -257,6 +259,90 @@ fn verify(
     Ok(())
 }
 
+pub(crate) fn fresh_directory(name: &str) -> anyhow::Result<()> {
+    let path = Path::new(name);
+    if let Some(parent) = path.parent().filter(|base| !base.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir(path)
+        .with_context(|| format!("give a new catalog directory, could not create {name}"))
+}
+
+pub(crate) fn fresh_streaming(dir: &str) -> anyhow::Result<StreamingConfig> {
+    anyhow::ensure!(!dir.is_empty(), "give a dedicated catalog directory");
+    let staging = format!("{dir}.staging");
+    anyhow::ensure!(
+        !Path::new(&staging).try_exists()?,
+        "staging directory already exists: {staging}"
+    );
+    fresh_directory(dir)?;
+    fresh_directory(&staging)?;
+    streaming_config(dir, Duration::from_mins(15), &staging)
+}
+
+pub(crate) fn node(
+    trader: &str,
+    streaming: StreamingConfig,
+    debug: bool,
+    factory: Box<dyn DataClientFactory>,
+    config: Box<dyn ClientConfig>,
+) -> anyhow::Result<LiveNode> {
+    let logging = LoggerConfig {
+        stdout_level: if debug {
+            LevelFilter::Debug
+        } else {
+            LevelFilter::Info
+        },
+        ..Default::default()
+    };
+    LiveNode::builder(TraderId::from(trader), Environment::Live)?
+        .with_logging(logging)
+        .with_delay_post_stop_secs(2)
+        .with_streaming_config(streaming)
+        .add_data_client(None, factory, config)?
+        .build()
+}
+
+pub(crate) async fn run(
+    node: &mut LiveNode,
+    dir: &str,
+    duration: Option<Duration>,
+    quarantined: &Quarantined,
+) -> anyhow::Result<()> {
+    let trader = node.trader_id();
+    let handle = node.handle();
+    let stop = duration.map(|limit| {
+        tokio::spawn(async move {
+            tokio::time::sleep(limit).await;
+            handle.stop();
+        })
+    });
+    let result = node.run().await;
+    if let Some(stop) = stop {
+        stop.abort();
+    }
+    node.dispose();
+    let quality = nothing_quarantined(trader.as_str(), quarantined);
+    result?;
+    quality?;
+    let staging = format!("{dir}.staging");
+    anyhow::ensure!(
+        staged_files(Path::new(&staging))?.is_empty(),
+        "unpromoted files in {staging}"
+    );
+    Ok(())
+}
+
+pub(crate) fn nothing_quarantined(venue: &str, quarantined: &Quarantined) -> anyhow::Result<()> {
+    log::info!("{venue} recording quality: {:?}", quarantined.totals());
+    let count = quarantined.count();
+    anyhow::ensure!(
+        count == 0,
+        "{venue} quarantined {count} venue messages, so the recording is incomplete"
+    );
+    Ok(())
+}
+
 pub(crate) fn streaming_config(
     catalog_dir: &str,
     rotate: Duration,
@@ -279,8 +365,10 @@ pub(crate) fn streaming_config(
     Ok(streaming)
 }
 
-pub(crate) async fn record(options: RecordOptions) -> anyhow::Result<()> {
-    let config = AsterDataClientConfig::default();
+async fn aster_ids(
+    options: &RecordOptions,
+    config: &AsterDataClientConfig,
+) -> anyhow::Result<Vec<InstrumentId>> {
     let instrument_ids: Vec<InstrumentId> = if options.all {
         anyhow::ensure!(
             options.symbols.is_empty(),
@@ -297,6 +385,13 @@ pub(crate) async fn record(options: RecordOptions) -> anyhow::Result<()> {
             .collect()
     };
     anyhow::ensure!(!instrument_ids.is_empty(), "no symbols to record");
+    Ok(instrument_ids)
+}
+
+pub(crate) async fn record(options: RecordOptions) -> anyhow::Result<()> {
+    let config = AsterDataClientConfig::default();
+    let quarantined = config.quarantined.clone();
+    let instrument_ids = aster_ids(&options, &config).await?;
     let requested = instrument_ids.clone();
 
     std::fs::create_dir_all(&options.catalog_dir)?;
@@ -369,6 +464,7 @@ pub(crate) async fn record(options: RecordOptions) -> anyhow::Result<()> {
     let result = node.run().await;
     reporter.abort();
     node.dispose();
+    nothing_quarantined(ASTER, &quarantined)?;
     verify(
         &options.catalog_dir,
         staging,
@@ -387,6 +483,38 @@ pub(crate) async fn record(options: RecordOptions) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_that_quarantined_a_message_fails() {
+        let counts = Quarantined::default();
+        counts.reset();
+        assert!(nothing_quarantined("TEST", &counts).is_ok());
+        counts.add();
+        assert!(nothing_quarantined("TEST", &counts).is_err());
+        let lost = Quarantined::default();
+        lost.dropped();
+        assert!(nothing_quarantined("TEST", &lost).is_err());
+        let gap = Quarantined::default();
+        gap.gap();
+        assert!(nothing_quarantined("TEST", &gap).is_err());
+    }
+
+    #[test]
+    fn fresh_recording_refuses_existing_catalog_or_staging() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("existing");
+        let dir = path.to_str().context("catalog path")?;
+        std::fs::create_dir(format!("{dir}.staging"))?;
+        assert!(fresh_streaming(dir).is_err());
+        assert!(!path.exists());
+        let next = temp.path().join("next");
+        let dir = next.to_str().context("catalog path")?;
+        std::fs::create_dir(dir)?;
+        assert!(fresh_streaming(dir).is_err());
+        assert!(!Path::new(&format!("{dir}.staging")).exists());
+        assert!(fresh_streaming("").is_err());
+        Ok(())
+    }
 
     #[test]
     fn staging_matches_sealed_and_partial_feather_files() {

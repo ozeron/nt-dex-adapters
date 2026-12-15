@@ -57,6 +57,7 @@ pub(crate) type Markets = Arc<MarketMap>;
 
 #[derive(Debug, Default)]
 struct State {
+    latest: UnixNanos,
     unavailable: HashSet<InstrumentId>,
     interest: HashMap<InstrumentId, UnixNanos>,
 }
@@ -91,7 +92,10 @@ impl Registry {
             demand,
             sender,
             cancel,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                latest: snapshot.ts_event,
+                ..State::default()
+            }),
         }
     }
 
@@ -127,10 +131,6 @@ impl Registry {
 
     pub(crate) fn apply(&self, snapshot: &MarketSnapshot) -> anyhow::Result<Vec<InstrumentAny>> {
         let received = get_atomic_clock_realtime().get_time_ns();
-        let current = self.markets.borrow().clone();
-        let previous = current.ids();
-        let mut next = MarketMap::default();
-        let mut changed = previous.len() != snapshot.listings.len();
         let mut state = self
             .state
             .lock()
@@ -139,6 +139,14 @@ impl Registry {
             !self.cancel.is_cancelled(),
             "RISEx session ended before the listings were applied"
         );
+        anyhow::ensure!(
+            snapshot.ts_event >= state.latest,
+            "stale RISEx listings snapshot"
+        );
+        let current = self.markets.borrow().clone();
+        let previous = current.ids();
+        let mut next = MarketMap::default();
+        let mut changed = previous.len() != snapshot.listings.len();
         for listing in &snapshot.listings {
             let spec = listing.spec;
             next.by_market.insert(spec.market_id, spec);
@@ -195,10 +203,11 @@ impl Registry {
                 open_interest_data_type(id),
             )))?;
         }
-        drop(state);
         if changed {
             self.markets.send_replace(Arc::new(next));
         }
+        state.latest = snapshot.ts_event;
+        drop(state);
         Ok(snapshot
             .listings
             .iter()
@@ -311,6 +320,45 @@ mod tests {
             }
         }
         assert_eq!(statuses, vec![MarketStatusAction::Trading]);
+        Ok(())
+    }
+
+    #[test]
+    fn older_snapshot_cannot_reverse_a_market_change() -> anyhow::Result<()> {
+        let first = snapshot()?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_demand_tx, demand) = watch::channel(Demand::new());
+        let registry = Registry::new(
+            &first,
+            demand,
+            EventSender::from(tx),
+            CancellationToken::new(),
+        );
+        let mut changed = first.clone();
+        changed.ts_event = first.ts_event.as_u64().saturating_add(1).into();
+        let market = &mut changed
+            .listings
+            .first_mut()
+            .ok_or_else(|| anyhow::anyhow!("no market"))?
+            .spec;
+        let old = *market;
+        market.market_id = u32::MAX;
+        let new = *market;
+        assert!(!new.same_definition(&old));
+        registry.apply(&changed)?;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DataEvent::Data(Data::Instrument(_)))
+        ));
+        assert!(registry.apply(&first).is_err());
+        assert!(
+            registry
+                .markets
+                .borrow()
+                .find(old.id)
+                .is_some_and(|s| s.same_definition(&new))
+        );
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 

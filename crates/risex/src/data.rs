@@ -1,7 +1,6 @@
 //! Nautilus lifecycle, live subscription demand, polled listings and REST requests.
 //! Quotes are derived from the streamed book, so subscribing to quotes also subscribes the
-//! venue's `orderbook` channel. The venue streams the full book, which serves any requested depth;
-//! the data engine passes the depth of `subscribe_book_at_interval` through to the deltas.
+//! venue's `orderbook` channel. Managed snapshots can select depth from the full book.
 //! Instrument status comes from the `system` channel and from listing changes. Open interest is
 //! custom data (`open_interest_data_type`), published from the polled market list. Closed bars
 //! are polled from REST; `request_funding_rates` returns settled hourly rates. An instrument
@@ -18,31 +17,29 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            BarsResponse, BookResponse, DataRequestFailed, DataResponse, FundingRatesResponse,
-            InstrumentResponse, InstrumentsResponse, RequestBars, RequestBookSnapshot,
-            RequestFundingRates, RequestInstrument, RequestInstruments, RequestTrades,
-            SubscribeBars, SubscribeBookDeltas, SubscribeCustomData, SubscribeFundingRates,
-            SubscribeIndexPrices, SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes,
-            SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
-            UnsubscribeCustomData, UnsubscribeFundingRates, UnsubscribeIndexPrices,
-            UnsubscribeInstrumentStatus, UnsubscribeMarkPrices, UnsubscribeQuotes,
-            UnsubscribeTrades,
+            BarsResponse, BookResponse, DataResponse, FundingRatesResponse, RequestBars,
+            RequestBookSnapshot, RequestFundingRates, RequestInstrument, RequestInstruments,
+            RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeCustomData,
+            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrumentStatus,
+            SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades, TradesResponse, UnsubscribeBars,
+            UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeFundingRates,
+            UnsubscribeIndexPrices, UnsubscribeInstrumentStatus, UnsubscribeMarkPrices,
+            UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
-use nautilus_core::{
-    UUID4, UnixNanos, datetime::datetime_to_unix_nanos, time::get_atomic_clock_realtime,
-};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::InstrumentAny,
 };
-use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use nt_dex_support::requests::{self, bounds, submit};
+use nt_dex_support::session::Tasks;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    candles::CandleSubscriptions,
+    candles::{CandleSubscriptions, ClosedBars},
     common::venue,
     config::RisexDataClientConfig,
     http::RisexHttpClient,
@@ -59,17 +56,7 @@ struct Session {
     demand: watch::Sender<Demand>,
     registry: Arc<Registry>,
     candles: CandleSubscriptions,
-    cancel: CancellationToken,
-    task: JoinHandle<()>,
-    poller: JoinHandle<()>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        self.task.abort();
-        self.poller.abort();
-    }
+    tasks: Tasks,
 }
 
 #[derive(Debug)]
@@ -97,7 +84,7 @@ impl RisexDataClient {
     fn session(&self) -> anyhow::Result<&Session> {
         self.session
             .as_ref()
-            .filter(|s| !s.task.is_finished() && !s.cancel.is_cancelled())
+            .filter(|s| s.tasks.running())
             .context("RISEx data client is disconnected")
     }
 
@@ -113,7 +100,7 @@ impl RisexDataClient {
     fn refresh_listings(&self) -> anyhow::Result<()> {
         let session = self.session()?;
         let registry = Arc::clone(&session.registry);
-        let cancel = session.cancel.clone();
+        let cancel = session.tasks.cancel.clone();
         let http = self.http.clone();
         get_runtime().spawn(async move {
             let result = tokio::select! {
@@ -167,33 +154,16 @@ impl RisexDataClient {
         Ok(())
     }
 
-    fn response<F, Fut>(&self, request_id: UUID4, run: F) -> anyhow::Result<()>
+    fn response<Fut>(
+        &self,
+        request_id: UUID4,
+        run: impl FnOnce(RisexHttpClient) -> Fut + Send + 'static,
+    ) -> anyhow::Result<()>
     where
-        F: FnOnce(RisexHttpClient) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<DataResponse>> + Send,
     {
-        let cancel = self.session()?.cancel.clone();
-        let http = self.http.clone();
-        let sender = self.sender.clone();
-        get_runtime().spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(anyhow::anyhow!("RISEx session disconnected")),
-                result = run(http) => result,
-            };
-            let event = match result {
-                Ok(response) => DataEvent::Response(response),
-                Err(error) => DataEvent::RequestFailed(DataRequestFailed {
-                    request_id,
-                    reason: format!("{error:#}"),
-                    response: None,
-                }),
-            };
-            if let Err(error) = sender.send(event) {
-                log::warn!("could not deliver RISEx request {request_id}: {error}");
-            }
-        });
-        Ok(())
+        let cancel = self.session()?.tasks.cancel.clone();
+        submit(request_id, &self.sender, cancel, &self.http, run)
     }
 
     fn definitions(
@@ -218,6 +188,14 @@ fn now() -> UnixNanos {
 
 #[async_trait::async_trait(?Send)]
 impl DataClient for RisexDataClient {
+    nt_dex_support::unsupported_subscriptions!(
+        subscribe_instruments: SubscribeInstruments,
+        subscribe_instrument: SubscribeInstrument,
+        subscribe_book_depth: SubscribeBookDepth,
+        subscribe_instrument_close: SubscribeInstrumentClose,
+        subscribe_option_greeks: SubscribeOptionGreeks,
+    );
+
     fn client_id(&self) -> ClientId {
         self.client_id
     }
@@ -232,7 +210,7 @@ impl DataClient for RisexDataClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(session) = &self.session {
-            session.cancel.cancel();
+            session.tasks.cancel.cancel();
         }
         Ok(())
     }
@@ -295,19 +273,15 @@ impl DataClient for RisexDataClient {
             demand,
             registry,
             candles: CandleSubscriptions::default(),
-            cancel,
-            task: get_runtime().spawn(task),
-            poller,
+            tasks: Tasks::new(cancel, get_runtime().spawn(task), Some(poller)),
         });
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.stop()?;
-        if let Some(mut session) = self.session.take()
-            && let Ok(join) = timeout(Duration::from_secs(2), &mut session.task).await
-        {
-            join?;
+        if let Some(session) = self.session.take() {
+            session.tasks.shutdown().await?;
         }
         Ok(())
     }
@@ -357,9 +331,13 @@ impl DataClient for RisexDataClient {
         session.candles.subscribe(
             &cmd.bar_types,
             &specs,
-            &self.http,
+            &ClosedBars {
+                http: self.http.clone(),
+                markets: session.registry.markets.subscribe(),
+            },
             &self.sender,
-            &session.cancel,
+            &session.tasks.cancel,
+            &self.config.quarantined,
         )
     }
 
@@ -411,7 +389,7 @@ impl DataClient for RisexDataClient {
     }
 
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
-        anyhow::ensure!(cmd.book_type == BookType::L2_MBP, "RISEx books are L2 MBP");
+        nt_dex_support::subscriptions::require_full_book(&cmd)?;
         self.add_demand(&cmd.instrument_ids, Channel::Book)
     }
 
@@ -420,40 +398,17 @@ impl DataClient for RisexDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        let client = request.client_id.unwrap_or(self.client_id);
-        self.definitions(request.request_id, move |instruments, received| {
-            Ok(DataResponse::Instruments(InstrumentsResponse::new(
-                request.request_id,
-                client,
-                venue(),
-                instruments,
-                datetime_to_unix_nanos(request.start),
-                datetime_to_unix_nanos(request.end),
-                received,
-                request.params,
-            )))
-        })
+        self.definitions(
+            request.request_id,
+            requests::instruments(request, self.client_id, venue())?,
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
-        let id = request.single_instrument_id()?;
-        let client = request.client_id.unwrap_or(self.client_id);
-        self.definitions(request.request_id, move |instruments, received| {
-            let instrument = instruments
-                .into_iter()
-                .find(|item| item.id() == id)
-                .with_context(|| format!("unknown RISEx instrument {id}"))?;
-            Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                request.request_id,
-                client,
-                id,
-                instrument,
-                datetime_to_unix_nanos(request.start),
-                datetime_to_unix_nanos(request.end),
-                received,
-                request.params,
-            ))))
-        })
+        self.definitions(
+            request.request_id,
+            requests::instrument(request, self.client_id)?,
+        )
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
@@ -482,17 +437,15 @@ impl DataClient for RisexDataClient {
         };
         let id = *id;
         let spec = self.spec(id)?;
-        let end = datetime_to_unix_nanos(request.end).unwrap_or_else(now);
-        let start = datetime_to_unix_nanos(request.start).unwrap_or_else(|| {
+        let (start, end) = bounds(request.start, request.end)?;
+        let end = end.unwrap_or_else(now);
+        let start = start.unwrap_or_else(|| {
             UnixNanos::from(end.as_u64().saturating_sub(DEFAULT_TRADE_WINDOW_NS))
         });
         let limit = request.limit.map(NonZeroUsize::get);
         let client = request.client_id.unwrap_or(self.client_id);
         self.response(request.request_id, move |http| async move {
             let mut data = http.trades(spec, start, end).await?;
-            for trade in &mut data {
-                trade.ts_init = trade.ts_event;
-            }
             if let Some(limit) = limit {
                 data.drain(..data.len().saturating_sub(limit));
             }
@@ -513,15 +466,11 @@ impl DataClient for RisexDataClient {
         let bar_type = request.single_bar_type()?;
         crate::rest::bar_interval(bar_type)?;
         let spec = self.spec(bar_type.instrument_id())?;
-        let start = datetime_to_unix_nanos(request.start);
-        let end = datetime_to_unix_nanos(request.end);
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request.limit.map(NonZeroUsize::get);
         let client = request.client_id.unwrap_or(self.client_id);
         self.response(request.request_id, move |http| async move {
-            let mut data = http.bars(spec, bar_type, start, end, limit).await?;
-            for bar in &mut data {
-                bar.ts_init = bar.ts_event;
-            }
+            let data = http.bars(spec, bar_type, start, end, limit).await?;
             Ok(DataResponse::Bars(BarsResponse::new(
                 request.request_id,
                 client,
@@ -538,15 +487,11 @@ impl DataClient for RisexDataClient {
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
         let id = request.single_instrument_id()?;
         let spec = self.spec(id)?;
-        let start = datetime_to_unix_nanos(request.start);
-        let end = datetime_to_unix_nanos(request.end);
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request.limit.map(NonZeroUsize::get);
         let client = request.client_id.unwrap_or(self.client_id);
         self.response(request.request_id, move |http| async move {
-            let mut data = http.funding(spec, start, end, limit).await?;
-            for rate in &mut data {
-                rate.ts_init = rate.ts_event;
-            }
+            let data = http.funding(spec, start, end, limit).await?;
             Ok(DataResponse::FundingRates(FundingRatesResponse::new(
                 request.request_id,
                 client,

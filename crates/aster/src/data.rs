@@ -10,22 +10,21 @@ use ahash::AHashMap;
 use anyhow::Context;
 use nautilus_common::{
     clients::{DataClient, execute_instrument_subscriptions},
-    live::{get_runtime, runner::get_data_event_sender, sender::EventSender},
+    live::{get_runtime, runner::try_get_data_event_sender, sender::EventSender},
     messages::{
         DataEvent,
         data::{
-            DataResponse, FundingRatesResponse, InstrumentResponse, InstrumentsResponse,
-            RequestFundingRates, RequestInstrument, RequestInstruments, RequestTrades,
-            SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
-            SubscribeInstruments, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
-            TradesResponse, UnsubscribeBookDeltas, UnsubscribeFundingRates, UnsubscribeIndexPrices,
-            UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
+            DataResponse, FundingRatesResponse, RequestFundingRates, RequestInstrument,
+            RequestInstruments, RequestTrades, SubscribeBookDeltas, SubscribeFundingRates,
+            SubscribeIndexPrices, SubscribeInstrument, SubscribeInstruments, SubscribeMarkPrices,
+            SubscribeQuotes, SubscribeTrades, TradesResponse, UnsubscribeBookDeltas,
+            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeMarkPrices,
+            UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
 use nautilus_core::{
-    AtomicMap, UnixNanos,
-    datetime::datetime_to_unix_nanos,
+    AtomicMap, UUID4, UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::book::recovery::BookRecoveryState;
@@ -36,6 +35,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
 };
 use nautilus_network::{Message, RECONNECTED};
+use nt_dex_support::requests::{self, bounds, submit};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::JoinHandle,
@@ -153,8 +153,8 @@ impl Session {
         let mut opening = std::mem::take(&mut self.unplaced);
         opening.retain(|stream| !changes.closed.contains(stream));
         opening.extend(changes.opened);
-        self.open(&opening).await;
         self.pool.unsubscribe(&changes.closed).await;
+        self.open(&opening).await;
     }
 
     fn request_snapshot(&mut self, symbol: Ustr) {
@@ -219,7 +219,10 @@ impl Session {
                         }
                         _ => self.subscriptions.wants(id, kind),
                     });
-                    if wanted && let Err(error) = self.sender.send(DataEvent::Data(data)) {
+                    if wanted
+                        && let Err(error) = self.sender.send(DataEvent::Data(data))
+                        && self.config.quarantined.dropped()
+                    {
                         log::error!("Aster failed to publish data: {error}");
                     }
                 }
@@ -233,6 +236,7 @@ impl Session {
             log::warn!(
                 "Aster WebSocket connection {slot} reconnected; resubscribing and resyncing its books"
             );
+            self.config.quarantined.reset();
             let (streams, unsent) = self.pool.resubscribe(slot).await;
             self.unplaced.extend(unsent);
             let books: Vec<InstrumentId> = self
@@ -255,7 +259,9 @@ impl Session {
         let envelope = match Envelope::parse(text) {
             Ok(envelope) => envelope,
             Err(error) => {
-                log::warn!("Aster dropped a frame: {error:#}");
+                if self.config.quarantined.add() {
+                    log::warn!("Aster dropped a frame: {error:#}");
+                }
                 return;
             }
         };
@@ -269,6 +275,7 @@ impl Session {
         if let Err(error) = self
             .feed
             .handle_envelope(&envelope, ts_init, &mut self.events)
+            && self.config.quarantined.add()
         {
             log::warn!("Aster dropped a frame: {error:#}");
         }
@@ -320,12 +327,16 @@ impl Session {
         result
     }
 
-    async fn on_message(&mut self, (slot, ts_init, message): PoolFrame) {
+    async fn on_message(&mut self, (slot, ts_init, _, message): PoolFrame) {
         self.pool.frame_received(&message);
         if let Message::Text(text) = message {
             match std::str::from_utf8(&text) {
                 Ok(text) => self.on_frame(slot, ts_init, text).await,
-                Err(error) => log::warn!("Aster dropped a frame: {error}"),
+                Err(error) => {
+                    if self.config.quarantined.add() {
+                        log::warn!("Aster dropped a frame: {error}");
+                    }
+                }
             }
         }
     }
@@ -394,12 +405,10 @@ impl Session {
                         oldest_frame = frames.try_recv().ok();
                     }
                     let count = frames.len().saturating_add(usize::from(oldest_frame.is_some()));
-                    let bytes = self.pool.queued_frame_bytes(count);
-                    let age_ms = oldest_frame.as_ref().map_or(0, |(_, ts, _)| {
-                        self.clock.get_time_ns().as_u64().saturating_sub(ts.as_u64()) / 1_000_000
-                    });
+                    let bytes = self.pool.queued_frame_bytes();
+                    let age_ms = oldest_frame.as_ref().map_or(0, |(_, _, queued, _)| queued.elapsed().as_millis());
                     log::info!(
-                        "Aster ingress backlog frames={count} bytes_estimate={bytes} oldest_ms={age_ms} \
+                        "Aster ingress backlog frames={count} queued_bytes={bytes} oldest_ms={age_ms} \
                          pending_book_bytes={} snapshot_jobs={}",
                         self.feed.buffered_depth_bytes(),
                         self.recoveries.values().filter(|state| state.is_running()).count()
@@ -560,6 +569,7 @@ impl Refresher {
 #[derive(Debug)]
 struct RunningSession {
     commands: UnboundedSender<Command>,
+    reserved: Subscriptions,
     cancel: CancellationToken,
     task: JoinHandle<()>,
     refresher: Option<JoinHandle<()>>,
@@ -621,7 +631,7 @@ impl AsterDataClient {
             config,
             http,
             clock: get_atomic_clock_realtime(),
-            sender: get_data_event_sender(),
+            sender: try_get_data_event_sender().context("Aster requires a Nautilus data sender")?,
             instruments: Arc::new(AtomicMap::new()),
             session: None,
         })
@@ -641,49 +651,70 @@ impl AsterDataClient {
             .with_context(|| format!("unknown Aster instrument {instrument_id}"))
     }
 
-    fn request_instrument_definitions(
+    fn response<Fut>(
         &self,
+        request_id: UUID4,
+        run: impl FnOnce(AsterHttpClient) -> Fut + Send + 'static,
+    ) -> anyhow::Result<()>
+    where
+        Fut: Future<Output = anyhow::Result<DataResponse>> + Send,
+    {
+        let cancel = self
+            .session
+            .as_ref()
+            .map(|session| session.cancel.clone())
+            .unwrap_or_default();
+        submit(request_id, &self.sender, cancel, &self.http, run)
+    }
+
+    fn definitions(
+        &self,
+        request_id: UUID4,
         into_response: impl FnOnce(Vec<InstrumentAny>, UnixNanos) -> anyhow::Result<DataResponse>
         + Send
         + 'static,
-    ) {
-        let http = self.http.clone();
-        let sender = self.sender.clone();
+    ) -> anyhow::Result<()> {
         let clock = self.clock;
-        get_runtime().spawn(async move {
-            let response = http
-                .request_instruments(clock.get_time_ns())
-                .await
-                .and_then(|parsed| into_response(parsed.instruments, clock.get_time_ns()));
-            match response {
-                Ok(response) => {
-                    if let Err(error) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Aster failed to send instrument response: {error}");
-                    }
-                }
-                Err(error) => log::error!("Aster instrument request failed: {error:#}"),
-            }
-        });
+        self.response(request_id, move |http| async move {
+            let parsed = http.request_instruments(clock.get_time_ns()).await?;
+            into_response(parsed.instruments, clock.get_time_ns())
+        })
     }
 
-    fn send(&self, command: Command) -> anyhow::Result<()> {
-        self.session
-            .as_ref()
-            .filter(|session| !session.cancel.is_cancelled())
-            .context("Aster data client is not connected")?
+    fn send(&mut self, command: Command) -> anyhow::Result<()> {
+        let session = self
+            .session
+            .as_mut()
+            .filter(|s| s.is_running())
+            .context("Aster data client is not connected")?;
+        anyhow::ensure!(
+            session.reserved.apply(&[command]).rejected.is_empty(),
+            "Aster stream capacity exhausted for {command:?}"
+        );
+        session
             .commands
             .send(command)
             .map_err(|_| anyhow::anyhow!("Aster session has stopped"))
     }
 
-    fn subscribe_kind(&self, instrument_ids: &[InstrumentId], kind: Kind) -> anyhow::Result<()> {
+    fn subscribe_kind(
+        &mut self,
+        instrument_ids: &[InstrumentId],
+        kind: Kind,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!instrument_ids.is_empty(), "empty Aster subscription");
         execute_instrument_subscriptions(instrument_ids, |instrument_id| {
             self.ensure_known(instrument_id)?;
             self.send(Command::Subscribe(instrument_id, kind))
         })
     }
 
-    fn unsubscribe_kind(&self, instrument_ids: &[InstrumentId], kind: Kind) -> anyhow::Result<()> {
+    fn unsubscribe_kind(
+        &mut self,
+        instrument_ids: &[InstrumentId],
+        kind: Kind,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!instrument_ids.is_empty(), "empty Aster subscription");
         execute_instrument_subscriptions(instrument_ids, |instrument_id| {
             self.send(Command::Unsubscribe(instrument_id, kind))
         })
@@ -711,6 +742,15 @@ impl AsterDataClient {
 
 #[async_trait::async_trait(?Send)]
 impl DataClient for AsterDataClient {
+    nt_dex_support::unsupported_subscriptions!(
+        subscribe: SubscribeCustomData,
+        subscribe_book_depth: SubscribeBookDepth,
+        subscribe_bars: SubscribeBars,
+        subscribe_instrument_status: SubscribeInstrumentStatus,
+        subscribe_instrument_close: SubscribeInstrumentClose,
+        subscribe_option_greeks: SubscribeOptionGreeks,
+    );
+
     fn client_id(&self) -> ClientId {
         self.client_id
     }
@@ -774,6 +814,7 @@ impl DataClient for AsterDataClient {
             self.config.book_buffer_bytes,
             self.config.session_book_buffer_bytes,
         );
+        feed.losses = self.config.quarantined.clone();
         match self.http.request_funding_intervals().await {
             Ok(intervals) => feed.set_funding_intervals(&intervals),
             Err(error) => log::warn!("Aster funding intervals unavailable: {error:#}"),
@@ -784,19 +825,13 @@ impl DataClient for AsterDataClient {
         }
 
         let (frames_tx, frames) = unbounded_channel();
-        let mut pool = StreamPool::new(
-            format!("{}/stream", self.config.base_url_ws.trim_end_matches('/')),
-            self.config.max_streams_per_connection,
-            self.config.max_connections,
-            frames_tx,
-            self.clock,
-        );
+        let cancel = CancellationToken::new();
+        let mut pool = StreamPool::new(&self.config, cancel.clone(), frames_tx, self.clock);
         pool.open_connection().await?;
 
         let (commands_tx, commands_rx) = unbounded_channel();
         let (snapshots_tx, snapshots_rx) = unbounded_channel();
         let (updates_tx, updates_rx) = unbounded_channel();
-        let cancel = CancellationToken::new();
         let session = Session {
             feed,
             pool,
@@ -831,6 +866,10 @@ impl DataClient for AsterDataClient {
         });
         self.session = Some(RunningSession {
             commands: commands_tx,
+            reserved: Subscriptions::new(StreamPool::capacity(
+                self.config.max_streams_per_connection,
+                self.config.max_connections,
+            )),
             cancel,
             task,
             refresher,
@@ -854,6 +893,12 @@ impl DataClient for AsterDataClient {
     }
 
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
+        nt_dex_support::subscriptions::require_full_book(&cmd)?;
+        anyhow::ensure!(
+            cmd.depth
+                .is_none_or(|depth| depth.get() <= usize::from(self.config.book_snapshot_depth)),
+            "Aster requested depth exceeds snapshot depth"
+        );
         self.subscribe_kind(&cmd.instrument_ids, Kind::Book)
     }
 
@@ -902,42 +947,17 @@ impl DataClient for AsterDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        let client_id = request.client_id.unwrap_or(self.client_id);
-        self.request_instrument_definitions(move |instruments, ts_init| {
-            Ok(DataResponse::Instruments(InstrumentsResponse::new(
-                request.request_id,
-                client_id,
-                common::venue(),
-                instruments,
-                datetime_to_unix_nanos(request.start),
-                datetime_to_unix_nanos(request.end),
-                ts_init,
-                request.params,
-            )))
-        });
-        Ok(())
+        self.definitions(
+            request.request_id,
+            requests::instruments(request, self.client_id, common::venue())?,
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
-        let instrument_id = request.single_instrument_id()?;
-        let client_id = request.client_id.unwrap_or(self.client_id);
-        self.request_instrument_definitions(move |instruments, ts_init| {
-            let instrument = instruments
-                .into_iter()
-                .find(|instrument| instrument.id() == instrument_id)
-                .with_context(|| format!("unknown Aster instrument {instrument_id}"))?;
-            Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                request.request_id,
-                client_id,
-                instrument_id,
-                instrument,
-                datetime_to_unix_nanos(request.start),
-                datetime_to_unix_nanos(request.end),
-                ts_init,
-                request.params,
-            ))))
-        });
-        Ok(())
+        self.definitions(
+            request.request_id,
+            requests::instrument(request, self.client_id)?,
+        )
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
@@ -946,8 +966,7 @@ impl DataClient for AsterDataClient {
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
         let symbol = common::raw_symbol(&instrument_id).to_owned();
-        let start = datetime_to_unix_nanos(request.start);
-        let end = datetime_to_unix_nanos(request.end);
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request
             .limit
             .map_or(TRADES_PAGE, std::num::NonZeroUsize::get)
@@ -958,29 +977,19 @@ impl DataClient for AsterDataClient {
             limit
         };
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let http = self.http.clone();
-        let sender = self.sender.clone();
         let clock = self.clock;
-
-        get_runtime().spawn(async move {
-            let mut trades = match http.request_trades(&symbol, fetch).await.and_then(|body| {
-                parse_trades(
-                    &body,
-                    instrument_id,
-                    price_precision,
-                    size_precision,
-                    clock.get_time_ns(),
-                )
-            }) {
-                Ok(trades) => trades,
-                Err(error) => {
-                    log::error!("Aster trades request for {instrument_id} failed: {error:#}");
-                    return;
-                }
-            };
+        self.response(request.request_id, move |http| async move {
+            let body = http.request_trades(&symbol, fetch).await?;
+            let mut trades = parse_trades(
+                &body,
+                instrument_id,
+                price_precision,
+                size_precision,
+                clock.get_time_ns(),
+            )?;
             trades.retain(|trade| in_window(trade.ts_event, start, end));
             trades.drain(..trades.len().saturating_sub(limit));
-            let response = DataResponse::Trades(TradesResponse::new(
+            Ok(DataResponse::Trades(TradesResponse::new(
                 request.request_id,
                 client_id,
                 instrument_id,
@@ -989,27 +998,19 @@ impl DataClient for AsterDataClient {
                 end,
                 clock.get_time_ns(),
                 request.params,
-            ));
-            if let Err(error) = sender.send(DataEvent::Response(response)) {
-                log::error!("Aster failed to send trades response: {error}");
-            }
-        });
-        Ok(())
+            )))
+        })
     }
 
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
         self.ensure_known(instrument_id)?;
         let symbol = common::raw_symbol(&instrument_id).to_owned();
-        let start = datetime_to_unix_nanos(request.start);
-        let end = datetime_to_unix_nanos(request.end);
+        let (start, end) = bounds(request.start, request.end)?;
         let limit = request.limit.map(std::num::NonZeroUsize::get);
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let http = self.http.clone();
-        let sender = self.sender.clone();
         let clock = self.clock;
-
-        get_runtime().spawn(async move {
+        self.response(request.request_id, move |http| async move {
             let to_millis = |nanos: UnixNanos| nanos.as_u64() / 1_000_000;
             let end_ms = end.map(to_millis);
             let tail = start.is_none() && end.is_some();
@@ -1029,20 +1030,11 @@ impl DataClient for AsterDataClient {
                 if wanted == 0 {
                     break;
                 }
-                let page = match http
+                let body = http
                     .request_funding_rates(&symbol, from_ms, end_ms, wanted)
-                    .await
-                    .and_then(|body| {
-                        parse_funding_rates(&body, instrument_id, previous, clock.get_time_ns())
-                    }) {
-                    Ok(page) => page,
-                    Err(error) => {
-                        log::error!(
-                            "Aster funding rates request for {instrument_id} failed: {error:#}"
-                        );
-                        return;
-                    }
-                };
+                    .await?;
+                let page =
+                    parse_funding_rates(&body, instrument_id, previous, clock.get_time_ns())?;
                 let full = page.len() >= wanted;
                 let last = page.last().map(|rate| to_millis(rate.ts_event));
                 previous = last.or(previous);
@@ -1061,7 +1053,7 @@ impl DataClient for AsterDataClient {
                     rates.truncate(limit);
                 }
             }
-            let response = DataResponse::FundingRates(FundingRatesResponse::new(
+            Ok(DataResponse::FundingRates(FundingRatesResponse::new(
                 request.request_id,
                 client_id,
                 instrument_id,
@@ -1070,11 +1062,7 @@ impl DataClient for AsterDataClient {
                 end,
                 clock.get_time_ns(),
                 request.params,
-            ));
-            if let Err(error) = sender.send(DataEvent::Response(response)) {
-                log::error!("Aster failed to send funding rates response: {error}");
-            }
-        });
-        Ok(())
+            )))
+        })
     }
 }

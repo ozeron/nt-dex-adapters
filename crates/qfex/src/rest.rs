@@ -6,16 +6,13 @@ use nautilus_model::{
     data::{Bar, BarType, BookOrder, FundingRateUpdate},
     enums::{BarAggregation, BookType, OrderSide, PriceType},
     orderbook::OrderBook,
-    types::Quantity,
 };
+use nt_dex_support::levels::{price, size_or_zero};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::{
-    common::{book_price, price, size},
-    parse::TickSpec,
-};
+use crate::{common::book_price, parse::TickSpec};
 
 pub(crate) const MINUTE: u64 = 60_000_000_000;
 pub(crate) const HOUR: u64 = 3_600_000_000_000;
@@ -69,7 +66,8 @@ pub(crate) fn book(body: &[u8], spec: TickSpec, depth: Option<usize>) -> anyhow:
         let mut previous = None;
         let mut count = 0usize;
         for [raw_price, raw_size] in levels.into_iter().flatten() {
-            if Decimal::from_str_exact(raw_size)?.is_zero() {
+            let qty = size_or_zero(raw_size, spec.lot)?;
+            if qty.is_zero() {
                 continue;
             }
             let px = book_price(raw_price, spec.tick)?;
@@ -82,7 +80,7 @@ pub(crate) fn book(body: &[u8], spec: TickSpec, depth: Option<usize>) -> anyhow:
                 "unordered QFEX REST book"
             );
             previous = Some(px);
-            let order = BookOrder::new(side, px, size(raw_size, spec.lot)?, 0);
+            let order = BookOrder::new(side, px, qty, 0);
             book.add(order, 0, 0, event);
             count = count.saturating_add(1);
             if depth == Some(count) {
@@ -137,19 +135,13 @@ pub(crate) fn candles(
         if close > received.as_u64() {
             continue;
         }
-        let volume = Decimal::from_str_exact(row.base_token_volume)?;
-        let volume = if volume.is_zero() {
-            Quantity::from_raw_checked(0, spec.lot.precision)?
-        } else {
-            size(row.base_token_volume, spec.lot)?
-        };
         rows.push(Bar::new_checked(
             kind,
             price(row.open, spec.tick)?,
             price(row.high, spec.tick)?,
             price(row.low, spec.tick)?,
             price(row.close, spec.tick)?,
-            volume,
+            size_or_zero(row.base_token_volume, spec.lot)?,
             close.into(),
             received,
         )?);

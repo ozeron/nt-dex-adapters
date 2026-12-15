@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/support",
     "crates/aster",
     "crates/qfex",
     "crates/risex",
@@ -24,6 +25,8 @@ rust-version = "1.99.1"
 publish = false
 
 [workspace.dependencies]
+nt-dex-support = { path = "crates/support" }
+
 # NautilusTrader v2.0.0rc9
 nautilus-backtest = "=0.68.0"
 nautilus-binance = "=0.68.0"

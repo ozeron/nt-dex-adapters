@@ -11,6 +11,7 @@ autotests = false
 arrow = ["dep:arrow", "dep:nautilus-serialization", "nautilus-serialization/arrow"]
 
 [dependencies]
+nt-dex-support.workspace = true
 anyhow = "1"
 arrow = { version = "59", optional = true }
 async-trait = "0.1"

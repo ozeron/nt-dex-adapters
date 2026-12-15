@@ -12,6 +12,7 @@ pub struct GrvtDataClientConfig {
     pub book_rate_ms: u16,
     pub trade_snapshot: u16,
     pub debug_frames: bool,
+    pub quarantined: nt_dex_support::quality::Quarantined,
 }
 
 impl Default for GrvtDataClientConfig {
@@ -25,6 +26,7 @@ impl Default for GrvtDataClientConfig {
             book_rate_ms: 100,
             trade_snapshot: 500,
             debug_frames: false,
+            quarantined: nt_dex_support::quality::Quarantined::default(),
         }
     }
 }

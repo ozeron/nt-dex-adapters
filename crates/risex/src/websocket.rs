@@ -25,8 +25,7 @@
 //!
 //! Everything leaves through `Output`, which drops repeats across reconnects; see `output`.
 //!
-//! A trade, oracle or funding payload that does not fit its instrument is logged with its raw
-//! frame and dropped; the socket stays up. `debug_frames` logs every raw frame at debug level.
+//! Count rejected payloads and keep the socket up. Only `debug_frames` logs raw frames.
 
 mod output;
 
@@ -173,18 +172,15 @@ impl Session {
         out
     }
 
-    fn acknowledged(&mut self, frame: &Envelope<'_>, text: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            frame.status == Some("success"),
-            "RISEx rejected a request: {text}"
-        );
+    fn acknowledged(&mut self, frame: &Envelope<'_>) -> anyhow::Result<()> {
+        anyhow::ensure!(frame.status == Some("success"), "RISEx rejected a request");
         if frame.kind != Some("subscribed") {
             return Ok(());
         }
         let wire = frame
             .channel
             .and_then(Wire::from_name)
-            .with_context(|| format!("RISEx acknowledged an unknown channel: {text}"))?;
+            .context("RISEx acknowledged an unknown channel")?;
         let echo: Echo = frame
             .data
             .map(|data| serde_json::from_str(data.get()))
@@ -201,7 +197,7 @@ impl Session {
             }
             anyhow::ensure!(
                 requested == echoed,
-                "RISEx {} filter differs from the request: {text}",
+                "RISEx {} filter differs from the request",
                 wire.name()
             );
         }
@@ -415,6 +411,12 @@ impl Stream {
         Ok(())
     }
 
+    fn quarantine(&self, wire: Wire, error: &anyhow::Error) {
+        if self.config.quarantined.add() {
+            log::warn!("RISEx {} message quarantined: {error:#}", wire.name());
+        }
+    }
+
     fn frame(
         &self,
         text: &str,
@@ -428,11 +430,11 @@ impl Stream {
         }
         let frame: Envelope = serde_json::from_str(text)?;
         if matches!(frame.kind, Some("subscribed" | "unsubscribed")) {
-            session.acknowledged(&frame, text)?;
+            session.acknowledged(&frame)?;
             return Ok(Vec::new());
         }
         if frame.status == Some("error") {
-            anyhow::bail!("RISEx request failed: {text}");
+            anyhow::bail!("RISEx request failed");
         }
         let Some(wire) = frame.channel.and_then(Wire::from_name) else {
             return Ok(Vec::new());
@@ -453,7 +455,7 @@ impl Stream {
                 {
                     match parse::trade(spec, &frame, received) {
                         Ok(trade) => out.push(Emit::trade(&trade)),
-                        Err(error) => quarantine(wire, &error, text),
+                        Err(error) => self.quarantine(wire, &error),
                     }
                 }
             }
@@ -470,7 +472,7 @@ impl Stream {
                         }
                     }
                 }
-                Err(error) => quarantine(wire, &error, text),
+                Err(error) => self.quarantine(wire, &error),
             },
             Wire::Funding => match parse::funding(&markets.by_market, &frame, received) {
                 Ok(rates) => {
@@ -480,7 +482,7 @@ impl Stream {
                         }
                     }
                 }
-                Err(error) => quarantine(wire, &error, text),
+                Err(error) => self.quarantine(wire, &error),
             },
             Wire::System => match parse::system(&markets.by_market, &frame, received) {
                 Ok(statuses) => {
@@ -491,7 +493,7 @@ impl Stream {
                         }
                     }
                 }
-                Err(error) => quarantine(wire, &error, text),
+                Err(error) => self.quarantine(wire, &error),
             },
         }
         Ok(out)
@@ -536,7 +538,8 @@ impl Stream {
                 }
             }
             Err(error) => {
-                log::warn!("RISEx book for {} resyncing: {error:#}", spec.id);
+                self.config.quarantined.reset();
+                self.quarantine(Wire::Orderbook, &error);
                 if self.config.debug_frames {
                     log::debug!("RISEx frame that broke the book: {text}");
                 }
@@ -548,13 +551,6 @@ impl Stream {
 
 fn listed(markets: &MarketMap, frame: &Envelope<'_>) -> anyhow::Result<Option<MarketSpec>> {
     Ok(markets.by_market.get(&frame.market()?).copied())
-}
-
-fn quarantine(wire: Wire, error: &anyhow::Error, text: &str) {
-    log::warn!(
-        "RISEx {} message quarantined: {error:#}; raw={text}",
-        wire.name()
-    );
 }
 
 #[cfg(test)]
@@ -824,16 +820,12 @@ mod tests {
             ("orderbook", &[2]),
         ] {
             let text = ack(channel, ids);
-            session.acknowledged(&serde_json::from_str(&text)?, &text)?;
+            session.acknowledged(&serde_json::from_str(&text)?)?;
         }
         assert!(session.pending.is_empty());
         session.requests(&one);
         let text = ack("trades", &[1, 2]);
-        assert!(
-            session
-                .acknowledged(&serde_json::from_str(&text)?, &text)
-                .is_err()
-        );
+        assert!(session.acknowledged(&serde_json::from_str(&text)?).is_err());
         Ok(())
     }
 

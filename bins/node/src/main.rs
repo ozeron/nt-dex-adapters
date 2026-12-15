@@ -22,7 +22,9 @@ mod kuru;
 mod ondo;
 mod qfex;
 mod record;
+mod replay;
 mod risex;
+mod snapshot;
 mod txflow;
 mod variational;
 
@@ -275,7 +277,7 @@ async fn main() -> anyhow::Result<()> {
         ["qfex-book", symbol] => qfex::book(symbol, None).await,
         ["qfex-book", symbol, depth] => qfex::book(symbol, Some(depth.parse()?)).await,
         ["record-qfex", dir, args @ ..] => qfex::record(dir, args).await,
-        ["replay-qfex", dir] => ondo::replay_venue(dir, nt_dex_qfex::QFEX),
+        ["replay-qfex", dir] => qfex::replay(dir),
         ["record-txflow", dir, args @ ..] => txflow::record(dir, args).await,
         ["replay-txflow", dir] => txflow::replay(dir),
         ["reconcile-txflow", dir] => txflow::reconcile(dir).await,

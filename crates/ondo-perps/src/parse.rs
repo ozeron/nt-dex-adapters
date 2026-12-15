@@ -7,16 +7,17 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Context;
 use nautilus_core::{UnixNanos, datetime::iso8601_to_unix_nanos};
 use nautilus_model::{
-    data::{BookOrder, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick},
-    enums::{AggressorSide, BookAction, OrderSide, RecordFlag},
+    data::{OrderBookDeltas, QuoteTick, TradeTick},
+    enums::AggressorSide,
     identifiers::{InstrumentId, Symbol, TradeId},
     instruments::{CryptoPerpetual, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
+use nt_dex_support::levels::{price, size, snapshot};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::common::{instrument_id, price, size};
+use crate::common::instrument_id;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TickSpec {
@@ -280,52 +281,15 @@ impl WireBook<'_> {
                 || (self.bids.len() <= usize::from(limit) && self.asks.len() <= usize::from(limit)),
             "Ondo depth exceeds {limit} levels per side"
         );
-        let event = iso8601_to_unix_nanos(self.time)?;
-        #[expect(clippy::as_conversions, reason = "fieldless enum to its u8 repr")]
-        let flags = RecordFlag::F_SNAPSHOT as u8;
-        #[expect(clippy::as_conversions, reason = "fieldless enum to its u8 repr")]
-        let last = RecordFlag::F_LAST as u8;
-        let mut deltas = Vec::with_capacity(self.snapshot_rows());
-        let mut reset = OrderBookDelta::clear(spec.id, 0, event, received);
-        reset.flags = flags;
-        deltas.push(reset);
-        if let (Some([bid, _]), Some([ask, _])) = (self.bids.first(), self.asks.first()) {
-            anyhow::ensure!(
-                depth_price(bid, spec.tick.precision)? < depth_price(ask, spec.tick.precision)?,
-                "crossed Ondo depth for {}",
-                spec.id
-            );
-        }
-        for (side, levels) in [(OrderSide::Buy, &self.bids), (OrderSide::Sell, &self.asks)] {
-            let mut previous = None;
-            for [raw_price, raw_size] in levels {
-                let px = depth_price(raw_price, spec.tick.precision)?;
-                anyhow::ensure!(
-                    previous.is_none_or(|old| if side == OrderSide::Buy {
-                        px < old
-                    } else {
-                        px > old
-                    }),
-                    "unordered Ondo depth for {}",
-                    spec.id
-                );
-                previous = Some(px);
-                let order = BookOrder::new(side, px, size(raw_size, spec.lot)?, 0);
-                deltas.push(OrderBookDelta::new_checked(
-                    spec.id,
-                    BookAction::Add,
-                    order,
-                    flags,
-                    0,
-                    event,
-                    received,
-                )?);
-            }
-        }
-        if let Some(delta) = deltas.last_mut() {
-            delta.flags |= last;
-        }
-        OrderBookDeltas::new_checked(spec.id, deltas)
+        snapshot(
+            spec.id,
+            0,
+            iso8601_to_unix_nanos(self.time)?,
+            received,
+            &self.bids,
+            &self.asks,
+            |[px, qty]| Ok((depth_price(px, spec.tick.precision)?, size(qty, spec.lot)?)),
+        )
     }
 }
 #[derive(Debug, Deserialize)]
@@ -365,7 +329,11 @@ pub fn rest_trades(
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{enums::BookType, instruments::Instrument, orderbook::OrderBook};
+    use nautilus_model::{
+        enums::{BookAction, BookType, OrderSide},
+        instruments::Instrument,
+        orderbook::OrderBook,
+    };
     use serde_json::Value;
 
     use super::*;
@@ -421,6 +389,7 @@ mod tests {
             serde_json::from_str(frame.data.context("payload")?.get())?;
 
         let book = snapshot.snapshot(spec, received, 0)?;
+        assert!(snapshot.snapshot(spec, received, 10).is_err());
         assert_eq!(book.deltas.len(), 197);
         assert_eq!(spec.tick, "1".parse::<Price>().map_err(anyhow::Error::msg)?);
         let odd_price: Price = "51521.1".parse().map_err(anyhow::Error::msg)?;

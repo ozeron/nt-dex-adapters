@@ -1,4 +1,4 @@
-//! Native market identity and exact decimal parsing on venue increments. Candle volume may be zero.
+//! Native market identity and timestamp conversion.
 //! `Stamps` gives every published item a strictly increasing `ts_init`, at or after its receive
 //! time, shared by the stream and the REST poller. One frame can yield several items with the
 //! same receive time, and a catalog replay orders by `ts_init` alone, so without this a replay
@@ -16,25 +16,11 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::Data,
     identifiers::{InstrumentId, Symbol, Venue},
-    types::{Price, Quantity},
 };
-use rust_decimal::Decimal;
 
 pub const TXFLOW: &str = "TXFLOW";
 
-#[derive(Clone, Debug, Default)]
-pub struct Quarantined(Arc<AtomicU64>);
-
-impl Quarantined {
-    #[must_use]
-    pub fn count(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn add(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
+pub use nt_dex_support::quality::Quarantined;
 
 pub(crate) fn venue() -> Venue {
     Venue::new(TXFLOW)
@@ -48,37 +34,6 @@ pub fn instrument_id(name: &str) -> anyhow::Result<InstrumentId> {
         "invalid TxFlow perpetual name {name:?}"
     );
     Ok(InstrumentId::new(Symbol::new_checked(name)?, venue()))
-}
-
-fn on_step(value: &str, step: Decimal, what: &str) -> anyhow::Result<Decimal> {
-    let decimal = Decimal::from_str_exact(value)?;
-    anyhow::ensure!(
-        !step.is_zero()
-            && decimal.is_sign_positive()
-            && !decimal.is_zero()
-            && decimal
-                .checked_rem(step)
-                .is_some_and(|remainder| remainder.is_zero()),
-        "{what} {value} is off TxFlow step {step}"
-    );
-    Ok(decimal)
-}
-
-pub(crate) fn price(value: &str, tick: Price) -> anyhow::Result<Price> {
-    let decimal = on_step(value, tick.as_decimal(), "price")?;
-    Price::from_decimal_dp(decimal, tick.precision).context("invalid TxFlow price")
-}
-
-pub(crate) fn size(value: &str, lot: Quantity) -> anyhow::Result<Quantity> {
-    let decimal = on_step(value, lot.as_decimal(), "size")?;
-    Quantity::from_decimal_dp(decimal, lot.precision).context("invalid TxFlow quantity")
-}
-
-pub(crate) fn volume(value: &str, lot: Quantity) -> anyhow::Result<Quantity> {
-    if Decimal::from_str_exact(value)?.is_zero() {
-        return Ok(Quantity::zero(lot.precision));
-    }
-    size(value, lot)
 }
 
 pub(crate) fn millis(value: u64) -> anyhow::Result<UnixNanos> {
@@ -129,6 +84,7 @@ impl Stamps {
 mod tests {
     use super::*;
     use nautilus_model::data::{HasTsInit, IndexPriceUpdate, MarkPriceUpdate};
+    use nautilus_model::types::Price;
 
     #[test]
     fn one_frame_gets_distinct_increasing_stamps() -> anyhow::Result<()> {

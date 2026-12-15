@@ -38,6 +38,7 @@ pub(crate) struct PricesClient {
     url: String,
     timeout: Duration,
     debug_frames: bool,
+    quarantined: nt_dex_support::quality::Quarantined,
 }
 
 #[derive(Debug)]
@@ -56,6 +57,7 @@ impl PricesClient {
             url: config.url_ws.clone(),
             timeout: Duration::from_secs(config.ws_timeout_secs),
             debug_frames: config.debug_frames,
+            quarantined: config.quarantined.clone(),
         })
     }
 
@@ -188,14 +190,17 @@ impl PricesClient {
                 || body.starts_with("invalid instrument")
                 || body.starts_with("unknown path")
             {
-                log::error!("Omni /prices rejected the session: {body}");
+                self.quarantined.add();
+                log::error!("Omni /prices rejected the session");
                 return Ok(Exit::Stop);
             }
             let (market, mark) = match parse_ws_mark(body.as_bytes(), received) {
                 Ok(Some(parsed)) => parsed,
                 Ok(None) => continue,
                 Err(error) => {
-                    log::warn!("Omni /prices frame rejected: {error}");
+                    if self.quarantined.add() {
+                        log::warn!("Omni /prices frame rejected: {error}");
+                    }
                     continue;
                 }
             };

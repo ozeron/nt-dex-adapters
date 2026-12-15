@@ -198,6 +198,16 @@ async fn bootstrap_and_polls_honor_cooldown_and_recover_from_timeout() -> anyhow
     connected?;
     assert!(ready_at?.duration_since(rejected_at?) >= Duration::from_secs(2));
     assert!(peer.client.is_connected());
+    let trades = nautilus_common::messages::data::SubscribeTrades::new(
+        btc,
+        None,
+        Some(btc.venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+    assert!(peer.client.subscribe_trades(trades).is_err());
     let other = InstrumentId::new(Symbol::new("ETH-PERP"), btc.venue);
     assert!(peer.client.subscribe_mark_prices(subscribe(other)).is_err());
     assert!(
