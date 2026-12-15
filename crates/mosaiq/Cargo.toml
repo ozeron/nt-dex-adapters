@@ -14,6 +14,7 @@ futures-util = "0.3"
 log = "0.4"
 nautilus-common.workspace = true
 nautilus-core.workspace = true
+nautilus-execution.workspace = true
 nautilus-live.workspace = true
 nautilus-model.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -27,7 +28,9 @@ url = "2"
 webpki-roots = "1"
 
 [dev-dependencies]
-nautilus-execution.workspace = true
+nautilus-hyperliquid.workspace = true
+nautilus-lighter.workspace = true
+nautilus-network.workspace = true
 nautilus-model = { workspace = true, features = ["test-support"] }
 
 [lints]

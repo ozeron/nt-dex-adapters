@@ -57,6 +57,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+    instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     types::{Price, Quantity},
 };
@@ -74,8 +75,8 @@ enum Venue {
     Lighter,
 }
 
-#[derive(Debug)]
-struct Market {
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct Market {
     size_decimals: u32,
     size_increment: Option<Decimal>,
     price_decimals: Option<u32>,
@@ -89,9 +90,37 @@ struct Market {
     reduce_only_only: bool,
 }
 
+impl Market {
+    pub(crate) fn paper(instrument: &InstrumentAny) -> Self {
+        Self {
+            size_decimals: instrument.size_precision().into(),
+            size_increment: Some(instrument.size_increment().as_decimal()),
+            price_decimals: Some(instrument.price_precision().into()),
+            tick_size: Some(instrument.price_increment().as_decimal()),
+            min_base: instrument.min_quantity().map(|q| q.as_decimal()),
+            max_base: instrument.max_quantity().map(|q| q.as_decimal()),
+            min_notional: instrument.min_notional().map(|n| n.as_decimal()),
+            max_limit_notional: instrument.max_notional().map(|n| n.as_decimal()),
+            supports_reduce_only: false,
+            supports_post_only: true,
+            reduce_only_only: false,
+        }
+    }
+}
+
 pub(crate) fn place(
     route: &Route,
     state: &Value,
+    order: &OrderAny,
+    cloid: &str,
+    slippage: Option<Decimal>,
+) -> Result<Value> {
+    place_item(route, market(route, state)?, order, cloid, slippage)
+}
+
+pub(crate) fn place_item(
+    route: &Route,
+    market: Market,
     order: &OrderAny,
     cloid: &str,
     slippage: Option<Decimal>,
@@ -108,7 +137,6 @@ pub(crate) fn place(
         order.status()
     );
     check_plain(order)?;
-    let market = market(route, state)?;
     let reduce_only = order.is_reduce_only();
     check_reduce_only(route, &market, reduce_only)?;
 
@@ -173,6 +201,17 @@ pub(crate) fn modify(
     quantity: Option<Quantity>,
     price: Option<Price>,
 ) -> Result<Value> {
+    modify_item(route, market(route, state)?, order, cloid, quantity, price)
+}
+
+pub(crate) fn modify_item(
+    route: &Route,
+    market: Market,
+    order: &OrderAny,
+    cloid: &str,
+    quantity: Option<Quantity>,
+    price: Option<Price>,
+) -> Result<Value> {
     let venue = venue(route)?;
     check_cloid(cloid)?;
     check_instrument(route, order)?;
@@ -193,7 +232,6 @@ pub(crate) fn modify(
         "cannot modify order in status {}",
         order.status()
     );
-    let market = market(route, state)?;
     check_reduce_only(route, &market, order.is_reduce_only())?;
 
     let current_price = order.price().context("limit order has no price")?;

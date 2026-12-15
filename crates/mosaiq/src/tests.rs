@@ -18,12 +18,13 @@ use nautilus_common::{
 use nautilus_core::UUID4;
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_model::{
-    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+    data::{QuoteTick, TradeTick},
+    enums::{AggressorSide, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::OrderEventAny,
-    identifiers::{AccountId, ClientOrderId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, Venue},
     instruments::{InstrumentAny, stubs::crypto_perpetual_ethusdt},
     orders::{Order, OrderAny, OrderTestBuilder},
-    types::{Currency, Price, Quantity},
+    types::{Currency, Money, Price, Quantity},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -34,7 +35,11 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
-use crate::{MosaiqExecutionClientConfig, MosaiqExecutionClientFactory, Route, reconcile::now};
+use crate::{
+    MosaiqExecutionClientConfig, MosaiqExecutionClientFactory, Route,
+    paper::{PaperConfig, PaperSession},
+    reconcile::now,
+};
 
 const USER: &str = "0x0000000000000000000000000000000000000001";
 type Socket = WebSocketStream<TcpStream>;
@@ -147,7 +152,7 @@ async fn apply_report(
     Ok(())
 }
 
-fn add_instrument(cache: &RefCell<Cache>, o: &OrderAny) -> Result<()> {
+fn btc_instrument(o: &OrderAny) -> InstrumentAny {
     let mut instrument = crypto_perpetual_ethusdt();
     instrument.id = o.instrument_id();
     instrument.base_currency = Currency::BTC();
@@ -157,10 +162,7 @@ fn add_instrument(cache: &RefCell<Cache>, o: &OrderAny) -> Result<()> {
     instrument.size_precision = 5;
     instrument.price_increment = Price::from("0.1");
     instrument.size_increment = Quantity::from("0.00001");
-    cache
-        .borrow_mut()
-        .add_instrument(InstrumentAny::CryptoPerpetual(instrument))?;
-    Ok(())
+    InstrumentAny::CryptoPerpetual(instrument)
 }
 
 fn update(key: &Value, status: &str, qty: &str) -> Value {
@@ -193,7 +195,7 @@ async fn lifecycle() -> Result<()> {
     client.start()?;
     let ((), (mut user, mut write)) = tokio::try_join!(client.connect(), server(&listener))?;
     assert!(matches!(rx.recv().await, Some(ExecutionEvent::Account(_))));
-    add_instrument(&cache, &o)?;
+    cache.borrow_mut().add_instrument(btc_instrument(&o))?;
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
     let id = client.client_id();
@@ -370,4 +372,110 @@ async fn uncertain_write() -> Result<()> {
 #[tokio::test]
 async fn ambiguity_preserves_cancel_path_and_wrong_user_ends_session() -> Result<()> {
     timeout(Duration::from_secs(8), uncertain_write()).await?
+}
+
+fn paper(o: &OrderAny, config: PaperConfig) -> Result<PaperSession> {
+    let mut sim = PaperSession::new(o.trader_id(), btc_instrument(o), config)?;
+    let ts = now();
+    sim.on_quote(&QuoteTick {
+        instrument_id: o.instrument_id(),
+        bid_price: Price::from("64000.0"),
+        ask_price: Price::from("64000.1"),
+        bid_size: Quantity::from("1.00000"),
+        ask_size: Quantity::from("0.00400"),
+        ts_event: ts,
+        ts_init: ts,
+    })?;
+    Ok(sim)
+}
+
+#[test]
+fn paper_partial_modify_and_cancel() -> Result<()> {
+    let o = order("P-1");
+    let id = o.client_order_id();
+    let mut sim = paper(&o, PaperConfig::vanilla(o.instrument_id())?)?;
+    sim.submit(&o)?;
+    assert_eq!(sim.order(id)?.status(), OrderStatus::Accepted);
+    assert!(sim.submit(&o).is_err());
+    let ts = now();
+    let mut trade = TradeTick {
+        instrument_id: o.instrument_id(),
+        price: Price::from("63999.9"),
+        size: Quantity::from("0.00400"),
+        aggressor_side: AggressorSide::Sell,
+        trade_id: TradeId::from("p1"),
+        ts_event: 1_u64.into(),
+        ts_init: ts,
+    };
+    assert_eq!(sim.on_trade(&trade)?, Vec::<OrderEventAny>::new());
+    trade.ts_event = ts;
+    assert!(matches!(
+        sim.on_trade(&trade)?.as_slice(),
+        [OrderEventAny::Filled(_)]
+    ));
+    assert_eq!(sim.on_trade(&trade)?, Vec::<OrderEventAny>::new());
+    let partial = sim.order(id)?;
+    assert_eq!(partial.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(
+        partial.commissions()[&Currency::USDC()],
+        Money::from("0.01024000 USDC")
+    );
+    sim.modify(id, Some(Quantity::from("0.00900")), None)?;
+    assert_eq!(sim.order(id)?.leaves_qty(), Quantity::from("0.00500"));
+    sim.cancel(id)?;
+    assert_eq!(sim.order(id)?.status(), OrderStatus::Canceled);
+    assert!(sim.cancel(id).is_err());
+    Ok(())
+}
+
+#[test]
+fn paper_ioc_remainder_is_canceled() -> Result<()> {
+    let id = ClientOrderId::from("P-IOC");
+    let o = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.01000"))
+        .price(Price::from("64000.1"))
+        .time_in_force(TimeInForce::Ioc)
+        .build();
+    let mut sim = paper(&o, PaperConfig::vanilla(o.instrument_id())?)?;
+    let events = sim.submit(&o)?;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            OrderEventAny::Submitted(_),
+            OrderEventAny::Accepted(_),
+            OrderEventAny::Filled(_),
+            OrderEventAny::Canceled(_)
+        ]
+    ));
+    let cached = sim.order(id)?;
+    assert_eq!(cached.status(), OrderStatus::Canceled);
+    assert_eq!(cached.filled_qty(), Quantity::from("0.00400"));
+    assert_eq!(
+        cached.commissions()[&Currency::USDC()],
+        Money::from("0.08192013 USDC")
+    );
+    Ok(())
+}
+
+#[test]
+fn paper_reserves_last_unit_for_cancel() -> Result<()> {
+    let o = order("P-2");
+    let id = o.client_order_id();
+    let mut config = PaperConfig::vanilla(o.instrument_id())?;
+    config.units_per_minute = 2;
+    config.cancel_reserve = 1;
+    let mut sim = paper(&o, config)?;
+    sim.submit(&o)?;
+    let denied = order("P-3");
+    sim.submit(&denied)?;
+    assert_eq!(
+        sim.order(denied.client_order_id())?.status(),
+        OrderStatus::Denied
+    );
+    sim.cancel(id)?;
+    assert_eq!(sim.order(id)?.status(), OrderStatus::Canceled);
+    Ok(())
 }

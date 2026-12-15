@@ -5,7 +5,9 @@
 mod config;
 mod execution;
 mod http;
+mod matching;
 mod orders;
+pub mod paper;
 mod reconcile;
 mod reports;
 mod websocket;
@@ -15,3 +17,6 @@ pub use execution::{MosaiqExecutionClient, MosaiqExecutionClientFactory};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod readonly;

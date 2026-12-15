@@ -4,6 +4,41 @@ Use **one execution client per Mosaiq account**. Keep the existing Lighter and H
 
 The Rust crate targets NautilusTrader 0.68.0. It is experimental. Loopback tests use synthetic messages. The recorder in `bins/node` stays data-only. The execution client does not subscribe to Mosaiq's paid market-data feeds.
 
+## Testing without live orders
+
+The [Mosaiq API documentation](https://docs.mosaiq.broker/) lists a production API. As of December 15, 2026, we found no published broker testnet. Native venue testnets cannot verify Mosaiq's routing, account permissions or reconciliation.
+
+### Paper execution on public data
+
+Run either command without any credentials. The last argument sets the sample length in seconds, from 1 to 600, with a default of 15.
+
+```sh
+cargo run --locked -p nt-dex-mosaiq --example paper -- lighter 15
+env -u HYPERLIQUID_PK cargo run --locked -p nt-dex-mosaiq --example paper -- hyperliquid 15
+```
+
+Each process loads one native BTC perp, subscribes to public quotes and trades, and registers only a local simulator with a private Nautilus execution engine. The Hyperliquid example refuses to start with `HYPERLIQUID_PK` set because its native data client can load that credential. The example never connects to Mosaiq. It buys 0.001 BTC on paper with an IOC at the ask, posts a bid for the same size, increases the bid by one lot and cancels any remaining bid at the end. It prints feed counts, cached order states, filled sizes and simulated commissions. A quiet sample with no trades or no quote updates fails the feed check.
+
+For custom inputs use `nt_dex_mosaiq::paper::PaperSession` in a standalone process. Feed it native `QuoteTick` and `TradeTick` events using `on_quote` and `on_trade`. Call `submit`, `modify` and `cancel` for local execution. Read cached state with `order`. Use the instrument's full size precision and synchronize the host clock with venue time.
+
+- New orders and changes need a valid quote received within two seconds by default. IOC limits consume only the displayed opposite top size and cancel the remainder. Each new quote refreshes available size.
+- Post-only GTC orders reject crossing prices. A maker fill requires an opposing trade strictly through the limit with both exchange and receive times after placement or modification. One print's volume is shared in price and time order. Amending loses queue priority. A quote move or a trade at the limit gives no fill.
+- `PaperConfig::vanilla` uses published tier 0 maker and taker rates in bps, 0.40 and 2.80 for Lighter and 0.96 and 3.20 for Hyperliquid. Override these for your fee tier. Each session starts with a separate simulated 1,200-unit minute budget and a 20-unit cancel reserve.
+
+Use the results to check order handling and fee arithmetic. The simulator omits market and reduce-only orders, broker margin, shared account usage, network latency, external queue position, internal crosses and funding. Paper fills cannot establish live execution quality or profitability.
+
+### Read-only production account check
+
+Provision a dedicated Mosaiq `read_only` key and its wallet or subaccount address through your secret manager as `MOSAIQ_READ_ONLY_API_KEY` and `MOSAIQ_USER`. The test ignores generic trading keys. It cannot verify the permissions of a key supplied in the read-only variable.
+
+```sh
+cargo test --locked -p nt-dex-mosaiq --lib readonly::production_read_only -- --ignored --exact --nocapture
+```
+
+This opt-in test discovers supported core perp routes from the account catalog, reads positions, open orders and the last 24 hours of fills, and checks startup snapshots on the private user socket. It verifies account identity and the USDC account report, prints counts and disconnects. The run times out after 90 seconds. An exposure on an unsupported route can fail reconciliation. It never opens the write socket or calls the trading-only rate limit endpoint. It does not test write permissions, sustained streaming or recovery after a disconnect.
+
+Run `cargo test --locked -p nt-dex-mosaiq` for offline coverage of both paths, including a loopback server that checks the exact requested endpoints and rejects account mismatches.
+
 ## Wiring
 
 Enable the `node` feature of `nautilus-live` in the trading application and register the factory there. For each perp, load the native instrument and cross-check the exact row under `assetData.universe[].venues[]` in [clearinghouse state](https://docs.mosaiq.broker/api/clearinghouse-state). The decimals below illustrate the shape of the configuration. Verify them and the venue symbols against the account's current catalog. Include every market with existing orders, fills in the reconciliation window or positions.
@@ -85,5 +120,3 @@ Measure elapsed time from strategy decision to socket send, broker answer, first
 Use actual `fees.exchange + fees.mosaiq + fees.priority` in USDC. As of December 15, 2026 the [published Lighter schedule](https://docs.mosaiq.broker/concepts/fees) lists Vanilla tier 0 at 0.40 maker and 2.80 taker bps, and Pro at 0.28 and 2.26 bps. On January 1, 2027 the announced Pro taker rate becomes 2.46 bps and a $1,000 monthly minimum applies, offset by positive net Mosaiq fees. Verify the account plan and overrides before projecting costs.
 
 Missing fees initially produce zero commission. A later fee-only update does not create another fill or retroactively correct the original commission. Reconcile those costs from the latest REST history before comparing P&L. Check funding and billing separately. The in-memory index retains active and unresolved orders plus 8,192 closed identities. The stream remembers the latest 8,192 trade IDs and 4,096 partial cancellations. Long-run memory, reconnect gaps, latency, fee corrections and live venue behavior still need qualification.
-
-Run `cargo test --locked -p nt-dex-mosaiq` for the offline suite. The engine test routes a native Lighter order through the factory and real Nautilus execution engine to a local mock. No broker account or credentials are required.
