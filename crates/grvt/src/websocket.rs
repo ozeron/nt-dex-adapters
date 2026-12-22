@@ -1466,9 +1466,9 @@ mod tests {
             .context("deadline")?;
         conn.retry_at.insert(key, due);
         conn.resyncs.insert(key, vec![now]);
-        assert!(conn.due_books(now).is_empty());
+        assert_eq!(conn.due_books(now), []);
         conn.retire(&key);
-        assert!(conn.due_books(due).is_empty());
+        assert_eq!(conn.due_books(due), []);
         assert!(conn.resyncs.is_empty());
         Ok(())
     }
