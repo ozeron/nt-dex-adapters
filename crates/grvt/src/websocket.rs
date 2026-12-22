@@ -1390,19 +1390,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_gaps_on_one_selector_reconnect() -> anyhow::Result<()> {
-        let (listener, client) = Client::start(&[(Channel::Depth, BTC)]).await?;
+    async fn stale_book_retries_leave_other_books_live() -> anyhow::Result<()> {
+        let (listener, mut client) =
+            Client::start(&[(Channel::Depth, BTC), (Channel::Depth, ETH)]).await?;
         let mut server = Server::accept(&listener).await?;
-        for _ in 0..=MAX_RESYNCS {
-            let request = server.request().await?;
-            server.ack(&request, 10, 1).await?;
+        let first = server.request().await?;
+        server.ack(&first, 10, 1).await?;
+        server
+            .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "1.0")]))
+            .await?;
+        server
+            .send(book_for(ETH, 0, 0, &[("10.0", "1.0")], &[("10.1", "1.0")]))
+            .await?;
+        client.book().await?;
+        client.book().await?;
+        server.send(book(13, 12, &[], &[])).await?;
+        for anchor in [0, 9, 0] {
+            let retry = server.request().await?;
+            assert_eq!(
+                retry.pointer("/params/selectors"),
+                Some(&json!(["BTC_USDT_Perp@100"]))
+            );
+            server.ack(&retry, anchor, 1).await?;
             server
-                .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "2.0")]))
+                .send(book(0, 0, &[("90.0", "1.0")], &[("90.1", "1.0")]))
                 .await?;
-            server.send(book(13, 12, &[], &[])).await?;
         }
-        let _closing = server.drain();
-        Server::accept(&listener).await?;
+        server.send(book(11, 0, &[("90.0", "2.0")], &[])).await?;
+        server
+            .send(book_for(ETH, 11, 10, &[("10.0", "2.0")], &[]))
+            .await?;
+        assert_eq!(
+            client.book().await?,
+            (spec(ETH)?.id, BookAction::Update, 11)
+        );
+        assert!(
+            timeout(Duration::from_millis(200), server.request())
+                .await
+                .is_err()
+        );
+        let retry = server.request().await?;
+        assert_eq!(
+            retry.pointer("/params/selectors"),
+            Some(&json!(["BTC_USDT_Perp@100"]))
+        );
+        server.ack(&retry, 20, 1).await?;
+        server
+            .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "1.0")]))
+            .await?;
+        assert_eq!(client.book().await?, (spec(BTC)?.id, BookAction::Clear, 20));
         client.stop().await
     }
 
