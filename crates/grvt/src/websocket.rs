@@ -4,7 +4,7 @@
 //! snapshot, then deltas), trades to `v1.trade@<snapshot>`, quotes/mark/index to the raw
 //! `v1.mini.d@0` and funding to `v1.ticker.d@1000`. Every subscribe asks for global sequence
 //! numbers, and each subscription only accepts the reply to its latest request id. A subscription
-//! fails the socket when its reply or a declared snapshot frame is overdue: one I/O timeout, or
+//! times out when a reply or declared snapshot frame is overdue: one I/O timeout, or
 //! three for a trade snapshot, which the venue may pace over many seconds.
 //!
 //! State is kept per `(stream, instrument)` and survives reconnects; the socket only holds the
@@ -29,9 +29,11 @@
 //!   rewinds pending recovery to its original anchor and invalidates old REST completions.
 //! - A refresh hands the feed changed and delisted markets. The feed swaps the spec, publishes the
 //!   new definition, then resubscribes that market; a delisted market is unsubscribed.
-//! - More than `MAX_RESYNCS` resubscriptions of one subscription within `RESYNC_WINDOW`, an overdue
-//!   reply or snapshot, a heartbeat timeout or a close reconnects with backoff. Set `debug_frames`
-//!   to log every raw frame.
+//! - After three immediate retries in a minute, pause just that book. Ignore its frames and
+//!   replies until the health tick sends a fresh request. Retry delays grow from 1 to 30 seconds.
+//!   Retiring demand cancels the retry. A timeout on a book retry stays local. Initial timeouts,
+//!   repeated non-book failures, heartbeat failures and transport errors reconnect the socket.
+//!   Set `debug_frames` to log every raw frame.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -412,12 +414,26 @@ struct Connection {
     request: u64,
     subscriptions: HashMap<Key, Subscription>,
     resyncs: HashMap<Key, Vec<Instant>>,
+    retry_at: HashMap<Key, Instant>,
 }
 
 impl Connection {
     fn next_request(&mut self) -> u64 {
         self.request = self.request.wrapping_add(1);
         self.request
+    }
+
+    fn retire(&mut self, key: &Key) {
+        self.subscriptions.remove(key);
+        self.resyncs.remove(key);
+        self.retry_at.remove(key);
+    }
+
+    fn due_books(&mut self, now: Instant) -> Vec<Key> {
+        self.retry_at
+            .extract_if(|_, at| *at <= now)
+            .map(|(key, _)| key)
+            .collect()
     }
 
     fn overdue(&self, io_timeout: Duration) -> Option<Key> {
@@ -601,7 +617,7 @@ impl Feed {
             .collect();
         for key in &stale {
             streams.states.remove(key);
-            conn.subscriptions.remove(key);
+            conn.retire(key);
         }
         for key in &added {
             let generation = streams.next_revision()?;
@@ -645,7 +661,20 @@ impl Feed {
         let selector = self.selector(key);
         let recent = conn.resyncs.entry(key).or_default();
         recent.retain(|at| at.elapsed() < RESYNC_WINDOW);
-        recent.push(Instant::now());
+        let now = Instant::now();
+        recent.push(now);
+        if key.0 == Stream::Book && recent.len() > MAX_RESYNCS {
+            let step = recent.len().saturating_sub(MAX_RESYNCS.saturating_add(1));
+            let delay = Duration::from_secs(2_u64.saturating_pow(u32::try_from(step)?).min(30));
+            conn.subscriptions.remove(&key);
+            conn.retry_at.insert(
+                key,
+                now.checked_add(delay)
+                    .context("invalid book retry deadline")?,
+            );
+            log::warn!("GRVT book {selector}: {reason}; isolated retry in {delay:?}");
+            return Ok(());
+        }
         anyhow::ensure!(
             recent.len() <= MAX_RESYNCS,
             "GRVT {} {selector} resynchronized {} times within a minute: {reason}",
@@ -653,6 +682,17 @@ impl Feed {
             recent.len()
         );
         log::warn!("GRVT {} {selector}: {reason}; resubscribing", key.0.wire());
+        self.resubscribe(ws, key, conn, streams).await
+    }
+
+    async fn resubscribe(
+        &self,
+        ws: &mut Socket,
+        key: Key,
+        conn: &mut Connection,
+        streams: &mut Streams,
+    ) -> anyhow::Result<()> {
+        let selector = self.selector(key);
         let request = conn.next_request();
         Self::begin(key, request, conn, streams);
         self.send(ws, rpc("subscribe", request, key.0, &[selector]))
@@ -778,7 +818,13 @@ impl Feed {
                 }
                 _ = health.tick() => {
                     if let Some(key) = conn.overdue(io_timeout) {
-                        anyhow::bail!("GRVT {} acknowledgement or snapshot timeout for {}", key.0.wire(), self.selector(key));
+                        if key.0 != Stream::Book || !conn.resyncs.contains_key(&key) {
+                            anyhow::bail!("GRVT {} acknowledgement or snapshot timeout for {}", key.0.wire(), self.selector(key));
+                        }
+                        effects.push(Effect::Resync(key, "book retry timed out".to_owned()));
+                    }
+                    for key in conn.due_books(Instant::now()) {
+                        self.resubscribe(&mut ws, key, &mut conn, streams).await?;
                     }
                 }
                 () = &mut deadline, if awaiting_pong => anyhow::bail!("GRVT heartbeat timeout"),
@@ -1387,6 +1433,44 @@ mod tests {
             (spec(ETH)?.id, BookAction::Update, 31)
         );
         client.stop().await
+    }
+
+    #[tokio::test]
+    async fn missing_book_retry_reply_stays_on_the_same_socket() -> anyhow::Result<()> {
+        let (listener, mut client) = Client::start(&[(Channel::Depth, BTC)]).await?;
+        let mut server = Server::accept(&listener).await?;
+        let first = server.request().await?;
+        server.ack(&first, 10, 0).await?;
+        let missed = server.request().await?;
+        let retry = server.request().await?;
+        assert_ne!(missed.get("id"), retry.get("id"));
+        server.ack(&missed, 15, 1).await?;
+        server
+            .send(book(0, 0, &[("90.0", "1.0")], &[("90.1", "1.0")]))
+            .await?;
+        server.ack(&retry, 20, 1).await?;
+        server
+            .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "1.0")]))
+            .await?;
+        assert_eq!(client.book().await?, (spec(BTC)?.id, BookAction::Clear, 20));
+        client.stop().await
+    }
+
+    #[test]
+    fn retiring_a_book_cancels_its_retry() -> anyhow::Result<()> {
+        let key = (Stream::Book, spec(BTC)?.id);
+        let mut conn = Connection::default();
+        let now = Instant::now();
+        let due = now
+            .checked_add(Duration::from_secs(1))
+            .context("deadline")?;
+        conn.retry_at.insert(key, due);
+        conn.resyncs.insert(key, vec![now]);
+        assert!(conn.due_books(now).is_empty());
+        conn.retire(&key);
+        assert!(conn.due_books(due).is_empty());
+        assert!(conn.resyncs.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

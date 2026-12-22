@@ -258,9 +258,11 @@ cargo run -p nt-dex-node -- reconcile-grvt /tmp/grvt-sample
 
 Every selector named in one reply is handled. Stream state is kept per stream and instrument and survives reconnects, so trades recover across one and an unchanged funding rate is not published again. Book and trade demand carries a generation: when a subscription is released and requested again, even if both changes coalesce or happen during reconnect backoff, the subscription is retired and starts over, so the book restarts from a snapshot and trades start a new watermark. A revised definition also invalidates pending recovery for the affected instrument.
 
-Frames from the old subscription that arrive before the new reply are skipped; the mainnet fixture `resync-ETH.jsonl` shows two of them. The new book snapshot starts with a Clear. Because the numbers are exchange-wide, catalog book sequences stay ordered across resubscriptions and reconnects without an offset. A resubscription snapshot may repeat the last sequence when the book did not change. The feed reconnects with backoff and subscribes everything again after any of these:
-- more than three resubscriptions of one subscription within a minute;
-- a missing reply, or a missing book, mini or ticker snapshot, after the I/O timeout, or a trade snapshot with no frame for three I/O timeouts;
+Frames from the old subscription that arrive before the new reply are skipped; the mainnet fixture `resync-ETH.jsonl` shows two of them. The new book snapshot starts with a Clear. Because the numbers are exchange-wide, catalog book sequences stay ordered across resubscriptions and reconnects without an offset. A resubscription snapshot may repeat the last sequence when the book did not change. After three immediate book retries within a minute, only the affected book pauses. The one-second health tick retries it with a delay based on failures in the last minute (1, 2, 4, 8, 16, then at most 30 seconds). A timed-out book retry follows the same rule. A retired subscription cancels pending retries.
+
+The feed reconnects with backoff and subscribes everything again after any of these:
+- more than three resubscriptions of one non-book subscription within a minute;
+- an overdue reply or snapshot, except on a book retry (one I/O timeout, or three idle timeouts for trade snapshots);
 - a missing Pong to the 10-second Ping;
 - a close.
 
