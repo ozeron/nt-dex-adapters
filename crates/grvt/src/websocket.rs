@@ -35,8 +35,12 @@
 //!   repeated non-book failures, heartbeat failures and transport errors reconnect the socket.
 //!   Set `debug_frames` to log every raw frame.
 
+//! Two auxiliary sockets share only selected depth demand. Each validates its own L2
+//! book. The first matching continuation wins, even when the primary is reconnecting.
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -51,6 +55,7 @@ use nautilus_model::{
     orderbook::OrderBook,
 };
 use nautilus_network::backoff::ExponentialBackoff;
+use nt_dex_support::arbitration::{Cursor, Decision, FirstValid};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpStream,
@@ -351,7 +356,103 @@ struct Fill {
     rows: anyhow::Result<Vec<TradeTick>>,
 }
 
+type Levels = Vec<(
+    Option<nautilus_model::enums::OrderSide>,
+    nautilus_model::types::Price,
+    nautilus_model::types::Quantity,
+)>;
+
+struct Race {
+    generation: u64,
+    floor: Option<u64>,
+    copies: FirstValid<Levels>,
+}
+
+impl Race {
+    fn new(generation: u64, floor: Option<u64>) -> Self {
+        Self {
+            generation,
+            floor,
+            copies: FirstValid::new(Duration::from_secs(2)),
+        }
+    }
+
+    fn reset(&mut self, generation: u64) {
+        *self = Self::new(generation, self.copies.sequence().or(self.floor));
+    }
+}
+
+struct Races {
+    books: Mutex<HashMap<InstrumentId, Race>>,
+    revised: watch::Sender<()>,
+}
+
+impl Races {
+    fn new() -> Self {
+        Self {
+            books: Mutex::default(),
+            revised: watch::channel(()).0,
+        }
+    }
+
+    fn invalidate(&self, id: InstrumentId) -> anyhow::Result<()> {
+        if let Some(race) = self
+            .books
+            .lock()
+            .map_err(|_| anyhow::anyhow!("book race poisoned"))?
+            .get_mut(&id)
+        {
+            race.reset(race.generation);
+        }
+        self.revised.send_replace(());
+        Ok(())
+    }
+
+    fn offer(
+        &self,
+        cursor: &mut Cursor,
+        generation: u64,
+        frame: &Inbound<'_>,
+        book: &OrderBook,
+    ) -> anyhow::Result<Decision> {
+        let mut books = self
+            .books
+            .lock()
+            .map_err(|_| anyhow::anyhow!("book race poisoned"))?;
+        let race = books
+            .entry(frame.spec.id)
+            .or_insert_with(|| Race::new(generation, None));
+        if generation < race.generation {
+            return Ok(Decision::Wait);
+        }
+        if generation > race.generation {
+            race.reset(generation);
+        }
+        if race.floor.is_some_and(|floor| frame.sequence < floor) {
+            return Ok(Decision::Resubscribe);
+        }
+        let levels = book
+            .bids(None)
+            .chain(book.asks(None))
+            .flat_map(|level| {
+                level
+                    .iter()
+                    .map(|order| (order.side, order.price, order.size))
+            })
+            .collect();
+        Ok(race.copies.offer(
+            cursor,
+            frame.sequence,
+            frame.snapshot.is_some(),
+            levels,
+            Instant::now(),
+        ))
+    }
+}
+
 struct Streams {
+    replica: bool,
+    races: Arc<Races>,
     revision: u64,
     states: HashMap<Key, State>,
     active: Wire,
@@ -362,6 +463,8 @@ struct Streams {
 impl Default for Streams {
     fn default() -> Self {
         Self {
+            replica: false,
+            races: Arc::new(Races::new()),
             revision: 0,
             states: HashMap::new(),
             active: Wire::new(),
@@ -405,6 +508,7 @@ impl Streams {
 }
 
 struct Subscription {
+    cursor: Cursor,
     selector: Selector,
     progress: Instant,
 }
@@ -514,6 +618,20 @@ impl Feed {
         Ok(ids)
     }
 
+    fn refresh(&self, update: Refresh, streams: &Streams) -> anyhow::Result<Vec<InstrumentId>> {
+        for id in update
+            .changed
+            .iter()
+            .map(|row| row.spec.id)
+            .chain(update.removed.iter().copied())
+        {
+            if self.redundant(id) {
+                streams.races.invalidate(id)?;
+            }
+        }
+        self.apply(update)
+    }
+
     async fn open(&self) -> anyhow::Result<Socket> {
         Ok(timeout(
             Duration::from_secs(self.config.io_timeout_secs),
@@ -523,48 +641,99 @@ impl Feed {
         .0)
     }
 
+    fn redundant(&self, id: InstrumentId) -> bool {
+        self.config
+            .redundant_books
+            .iter()
+            .any(|name| name == id.symbol.as_str())
+    }
+
+    fn replicas_wanted(&self, demand: &Demand) -> bool {
+        demand
+            .keys()
+            .any(|&(channel, id)| channel == Channel::Depth && self.redundant(id))
+    }
+
     pub(crate) async fn connect_and_run(
         self,
-        mut rx: watch::Receiver<Demand>,
-        mut refresh: mpsc::UnboundedReceiver<Refresh>,
+        rx: watch::Receiver<Demand>,
+        refresh: mpsc::UnboundedReceiver<Refresh>,
     ) -> anyhow::Result<impl Future<Output = ()> + Send> {
         let first = self.open().await?;
-        let mut backoff = ExponentialBackoff::new(
-            Duration::from_secs(1),
-            Duration::from_secs(30),
-            2.0,
-            0,
-            false,
-        )?;
+        let backoff = || {
+            ExponentialBackoff::new(
+                Duration::from_secs(1),
+                Duration::from_secs(30),
+                2.0,
+                0,
+                false,
+            )
+        };
+        let delays = [backoff()?, backoff()?, backoff()?];
         Ok(async move {
-            let mut socket = Some(first);
-            let mut streams = Streams::default();
-            loop {
-                let started = Instant::now();
-                let run = async {
-                    let connection = match socket.take() {
-                        Some(s) => s,
-                        None => self.open().await?,
-                    };
-                    self.serve(connection, &mut rx, &mut refresh, &mut streams)
-                        .await
-                };
-                tokio::select! {
-                    () = self.cancel.cancelled() => break,
-                    result = run => match result {
-                        Ok(()) => break,
-                        Err(error) => log::warn!("GRVT public feed interrupted: {error:#}"),
-                    }
-                }
-                if started.elapsed() >= STABLE_CONNECTION {
-                    backoff.reset();
-                }
-                tokio::select! {
-                    () = self.cancel.cancelled() => break,
-                    () = sleep(backoff.next_duration()) => {}
-                }
+            let races = Arc::new(Races::new());
+            let [primary, second, third] = delays;
+            let spare = |delay| {
+                self.run_lane(
+                    None,
+                    rx.clone(),
+                    mpsc::unbounded_channel().1,
+                    races.clone(),
+                    delay,
+                )
+            };
+            tokio::select! {
+                () = self.cancel.cancelled() => {}
+                () = self.run_lane(Some(first), rx.clone(), refresh, races.clone(), primary) => {}
+                () = spare(second) => {}
+                () = spare(third) => {}
             }
         })
+    }
+
+    async fn run_lane(
+        &self,
+        mut socket: Option<Socket>,
+        mut rx: watch::Receiver<Demand>,
+        mut refresh: mpsc::UnboundedReceiver<Refresh>,
+        races: Arc<Races>,
+        mut backoff: ExponentialBackoff,
+    ) {
+        let replica = socket.is_none();
+        let mut revised = races.revised.subscribe();
+        let mut streams = Streams {
+            replica,
+            races,
+            ..Streams::default()
+        };
+        loop {
+            if replica && rx.wait_for(|d| self.replicas_wanted(d)).await.is_err() {
+                return;
+            }
+            revised.borrow_and_update();
+            let started = Instant::now();
+            let run = async {
+                let connection = match socket.take() {
+                    Some(s) => s,
+                    None => self.open().await?,
+                };
+                self.serve(connection, &mut rx, &mut refresh, &mut streams)
+                    .await
+            };
+            tokio::select! {
+                biased;
+                _ = revised.changed(), if replica => continue,
+                result = run => match result {
+                    Ok(()) if replica && rx.has_changed().is_ok() => continue,
+                    Ok(()) => return,
+                    Err(error) => log::warn!("GRVT public feed interrupted (replica={replica}): {error:#}"),
+                }
+            }
+            if started.elapsed() >= STABLE_CONNECTION {
+                backoff.reset();
+            }
+            sleep(backoff.next_duration()).await;
+        }
     }
 
     async fn send(&self, ws: &mut Socket, frame: Value) -> anyhow::Result<()> {
@@ -582,6 +751,7 @@ impl Feed {
         conn.subscriptions.insert(
             key,
             Subscription {
+                cursor: Cursor::default(),
                 selector,
                 progress: Instant::now(),
             },
@@ -603,7 +773,10 @@ impl Feed {
         conn: &mut Connection,
         streams: &mut Streams,
     ) -> anyhow::Result<()> {
-        let wanted = self.wanted(demand)?;
+        let mut wanted = self.wanted(demand)?;
+        if streams.replica {
+            wanted.retain(|&(stream, id), _| stream == Stream::Book && self.redundant(id));
+        }
         let stale: Vec<Key> = streams
             .active
             .iter()
@@ -787,26 +960,33 @@ impl Feed {
         let mut ping_id = 0_u64;
         let mut conn = Connection::default();
         while let Ok(update) = refresh.try_recv() {
-            for id in self.apply(update)? {
+            for id in self.refresh(update, streams)? {
                 streams.revised(id)?;
             }
         }
         let mut demand = rx.borrow_and_update().clone();
+        if streams.replica && !self.replicas_wanted(&demand) {
+            return Ok(());
+        }
         self.sync(&mut ws, &demand, true, &mut conn, streams)
             .await?;
         let mut effects = Vec::new();
         loop {
             tokio::select! {
+                biased;
                 change = rx.changed() => {
                     if change.is_err() {
                         return Ok(());
                     }
                     demand = rx.borrow_and_update().clone();
+                    if streams.replica && !self.replicas_wanted(&demand) {
+                        return Ok(());
+                    }
                     self.sync(&mut ws, &demand, false, &mut conn, streams).await?;
                 }
                 Some(fill) = streams.fills.1.recv() => effects = streams.filled(fill),
                 Some(update) = refresh.recv() => {
-                    let changed = self.apply(update)?;
+                    let changed = self.refresh(update, streams)?;
                     for &id in &changed { streams.revised(id)?; }
                     self.sync(&mut ws, &demand, false, &mut conn, streams).await?;
                     effects = changed
@@ -950,7 +1130,31 @@ impl Feed {
             received,
         };
         let wants = |channel: Channel| demand.contains_key(&(channel, spec.id));
-        if let Err(error) = state.apply(&frame, wants, &mut streams.published, effects) {
+        let start = effects.len();
+        let result = state.apply(&frame, wants, &mut streams.published, effects);
+        if result.is_ok()
+            && self.redundant(spec.id)
+            && let Kind::Book(Some(book)) = &state.kind
+        {
+            let generation = *streams.active.get(&key).context("book without demand")?;
+            let decision = streams
+                .races
+                .offer(&mut sub.cursor, generation, &frame, book)?;
+            if decision != Decision::Publish {
+                effects.truncate(start);
+                if matches!(decision, Decision::Conflict | Decision::Resubscribe) {
+                    if decision == Decision::Conflict {
+                        self.config.quarantined.add();
+                    }
+                    effects.push(Effect::Resync(
+                        key,
+                        format!("redundant book {decision:?} at {sequence}"),
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        if let Err(error) = result {
             if self.config.quarantined.add() {
                 log::warn!(
                     "GRVT {} {} message quarantined: {error:#}",
@@ -1057,6 +1261,7 @@ mod tests {
             Feed {
                 http: GrvtHttpClient::new(url_http, 2)?,
                 config: GrvtDataClientConfig {
+                    redundant_books: Vec::new(),
                     url_ws,
                     io_timeout_secs: 2,
                     heartbeat_secs: 1,
@@ -1149,13 +1354,29 @@ mod tests {
             channels: &[(Channel, &str)],
             url_http: &str,
         ) -> anyhow::Result<(TcpListener, Self)> {
+            Self::launch(channels, url_http, false).await
+        }
+
+        async fn launch(
+            channels: &[(Channel, &str)],
+            url_http: &str,
+            redundant: bool,
+        ) -> anyhow::Result<(TcpListener, Self)> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let cancel = CancellationToken::new();
-            let (feed, events) = feed(
+            let (mut feed, events) = feed(
                 format!("ws://{}", listener.local_addr()?),
                 url_http,
                 &cancel,
             )?;
+            if redundant {
+                feed.config.redundant_books = GrvtDataClientConfig::default().redundant_books;
+                for &(_, symbol) in channels {
+                    let tick = spec(symbol)?;
+                    feed.instruments
+                        .write(|map| map.insert(symbol.to_owned(), tick))?;
+                }
+            }
             let demand = channels
                 .iter()
                 .zip(1..)
@@ -1290,6 +1511,125 @@ mod tests {
                 "instrument":BTC,"mark_price":"60383.531548031"}})
             .to_string(),
         )
+    }
+
+    async fn three_books() -> anyhow::Result<(Client, Server, Server, Server)> {
+        let (listener, mut client) =
+            Client::launch(&[(Channel::Depth, BTC)], NO_HTTP, true).await?;
+        let mut a = Server::accept(&listener).await?;
+        let mut b = Server::accept(&listener).await?;
+        let mut c = Server::accept(&listener).await?;
+        for server in [&mut a, &mut b, &mut c] {
+            let request = server.request().await?;
+            assert_eq!(
+                request.pointer("/params/use_global_sequence_number"),
+                Some(&json!(true))
+            );
+            server.ack(&request, 10, 1).await?;
+            server
+                .send(book(0, 0, &[("100.0", "1.0")], &[("100.1", "1.0")]))
+                .await?;
+        }
+        assert_eq!(client.book().await?, (spec(BTC)?.id, BookAction::Clear, 10));
+        assert!(client.quiet().await);
+        Ok((client, a, b, c))
+    }
+
+    #[tokio::test]
+    async fn all_three_sockets_can_win_and_survive_primary_loss() -> anyhow::Result<()> {
+        let (mut client, mut a, mut b, mut c) = three_books().await?;
+        let first = book(12, 10, &[("100.0", "2.0")], &[]);
+        a.send(first.clone()).await?;
+        assert_eq!(
+            client.book().await?,
+            (spec(BTC)?.id, BookAction::Update, 12)
+        );
+        b.send(first.clone()).await?;
+        c.send(first).await?;
+        drop(a);
+        let second = book(19, 12, &[("100.0", "3.0")], &[]);
+        c.send(second.clone()).await?;
+        assert_eq!(
+            client.book().await?,
+            (spec(BTC)?.id, BookAction::Update, 19)
+        );
+        b.send(second).await?;
+        b.send(book(21, 19, &[], &[])).await?;
+        b.send(book(25, 21, &[("100.0", "4.0")], &[])).await?;
+        assert_eq!(
+            client.book().await?,
+            (spec(BTC)?.id, BookAction::Update, 25)
+        );
+        assert!(client.quiet().await);
+        client.stop().await
+    }
+
+    #[tokio::test]
+    async fn crossing_gap_and_conflicting_copy_do_not_poison_other_lanes() -> anyhow::Result<()> {
+        let (mut client, mut a, mut b, mut c) = three_books().await?;
+        a.send(book(11, 10, &[("100.2", "1.0")], &[])).await?;
+        let retry = a.request().await?;
+        b.send(book(13, 12, &[], &[])).await?;
+        b.request().await?;
+        c.send(book(11, 10, &[("100.0", "2.0")], &[])).await?;
+        assert_eq!(
+            client.book().await?,
+            (spec(BTC)?.id, BookAction::Update, 11)
+        );
+        a.ack(&retry, 11, 1).await?;
+        a.send(book(0, 0, &[("100.0", "9.0")], &[("100.1", "1.0")]))
+            .await?;
+        a.request().await?;
+        c.send(book(12, 11, &[("100.0", "3.0")], &[])).await?;
+        assert_eq!(
+            client.book().await?,
+            (spec(BTC)?.id, BookAction::Update, 12)
+        );
+        client.stop().await
+    }
+
+    #[tokio::test]
+    async fn replicas_only_request_selected_depth() -> anyhow::Result<()> {
+        let channels = [
+            (Channel::Depth, BTC),
+            (Channel::Depth, ETH),
+            (Channel::Depth, "SOL_USDT_Perp"),
+            (Channel::Depth, "XRP_USDT_Perp"),
+            (Channel::Trades, BTC),
+        ];
+        let (listener, client) = Client::launch(&channels, NO_HTTP, true).await?;
+        let mut primary = Server::accept(&listener).await?;
+        let mut second = Server::accept(&listener).await?;
+        let mut third = Server::accept(&listener).await?;
+        let request = primary.request().await?;
+        assert_eq!(
+            request
+                .pointer("/params/selectors")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(4)
+        );
+        assert_eq!(
+            primary.request().await?.pointer("/params/stream"),
+            Some(&json!(Stream::Trade.wire()))
+        );
+        for server in [&mut second, &mut third] {
+            let request = server.request().await?;
+            assert_eq!(
+                request.pointer("/params/selectors"),
+                Some(&json!([
+                    "BTC_USDT_Perp@100",
+                    "ETH_USDT_Perp@100",
+                    "SOL_USDT_Perp@100"
+                ]))
+            );
+            assert!(
+                timeout(Duration::from_millis(100), server.request())
+                    .await
+                    .is_err()
+            );
+        }
+        client.stop().await
     }
 
     #[tokio::test]
