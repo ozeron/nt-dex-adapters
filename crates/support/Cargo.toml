@@ -8,6 +8,7 @@ autotests = false
 
 [dependencies]
 anyhow = "1"
+futures-util = "0.3"
 jiff = "0.2"
 log = "0.4"
 nautilus-common.workspace = true

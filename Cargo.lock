@@ -4750,6 +4750,7 @@ name = "nt-dex-support"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "jiff 0.2.46",
  "log",
  "nautilus-common",

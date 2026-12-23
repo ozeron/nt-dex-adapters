@@ -35,7 +35,7 @@
 //!   repeated non-book failures, heartbeat failures and transport errors reconnect the socket.
 //!   Set `debug_frames` to log every raw frame.
 //!
-//! Two auxiliary sockets share only selected depth demand. Each validates its own L2
+//! Auxiliary sockets share only selected depth demand. Each validates its own L2
 //! book. The first matching continuation wins, even when the primary is reconnecting.
 //! GRVT gateways can assign different global sequences to identical batches. Match
 //! on exchange event nanoseconds and exact L2 state. Require the winning raw sequence
@@ -437,6 +437,15 @@ impl Races {
         book: &OrderBook,
         event: UnixNanos,
     ) -> anyhow::Result<Decision> {
+        let levels = book
+            .bids(None)
+            .chain(book.asks(None))
+            .flat_map(|level| {
+                level
+                    .iter()
+                    .map(|order| (order.side, order.price, order.size))
+            })
+            .collect();
         let mut books = self
             .books
             .lock()
@@ -463,15 +472,6 @@ impl Races {
             cursor.defer(position);
             return Ok(Decision::Wait);
         }
-        let levels = book
-            .bids(None)
-            .chain(book.asks(None))
-            .flat_map(|level| {
-                level
-                    .iter()
-                    .map(|order| (order.side, order.price, order.size))
-            })
-            .collect();
         let decision = race
             .copies
             .offer(cursor, position, snapshot, levels, Instant::now());
@@ -483,6 +483,9 @@ impl Races {
 }
 
 struct Streams {
+    lane: usize,
+    wins: u64,
+    duplicates: u64,
     replica: bool,
     races: Arc<Races>,
     revision: u64,
@@ -495,6 +498,9 @@ struct Streams {
 impl Default for Streams {
     fn default() -> Self {
         Self {
+            lane: 0,
+            wins: 0,
+            duplicates: 0,
             replica: false,
             races: Arc::new(Races::new()),
             revision: 0,
@@ -674,10 +680,12 @@ impl Feed {
     }
 
     fn redundant(&self, id: InstrumentId) -> bool {
-        self.config
-            .redundant_books
-            .iter()
-            .any(|name| name == id.symbol.as_str())
+        self.config.connections > 1
+            && self
+                .config
+                .redundant_books
+                .iter()
+                .any(|name| name == id.symbol.as_str())
     }
 
     fn replicas_wanted(&self, demand: &Demand) -> bool {
@@ -701,25 +709,31 @@ impl Feed {
                 false,
             )
         };
-        let delays = [backoff()?, backoff()?, backoff()?];
+        let count = if self.config.redundant_books.is_empty() {
+            1
+        } else {
+            self.config.connections
+        };
+        let delays = (0..count)
+            .map(|_| backoff())
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Box::pin(async move {
             let races = Arc::new(Races::new());
-            let [primary, second, third] = delays;
-            let spare = |delay| {
-                self.run_lane(
-                    None,
-                    rx.clone(),
-                    mpsc::unbounded_channel().1,
-                    races.clone(),
-                    delay,
-                )
-            };
-            tokio::select! {
-                () = self.cancel.cancelled() => {}
-                () = self.run_lane(Some(first), rx.clone(), refresh, races.clone(), primary) => {}
-                () = spare(second) => {}
-                () = spare(third) => {}
-            }
+            let mut primary = Some((first, refresh));
+            let lanes = delays.into_iter().enumerate().map(|(lane, delay)| {
+                let (socket, updates) = match primary.take() {
+                    Some((socket, updates)) => (Some(socket), updates),
+                    None => (None, mpsc::unbounded_channel().1),
+                };
+                let streams = Streams {
+                    lane,
+                    replica: lane != 0,
+                    races: races.clone(),
+                    ..Streams::default()
+                };
+                self.run_lane(socket, rx.clone(), updates, streams, delay)
+            });
+            nt_dex_support::session::supervise(&self.cancel, lanes).await;
         }))
     }
 
@@ -728,16 +742,13 @@ impl Feed {
         mut socket: Option<Socket>,
         mut rx: watch::Receiver<Demand>,
         mut refresh: mpsc::UnboundedReceiver<Refresh>,
-        races: Arc<Races>,
+        mut streams: Streams,
         mut backoff: ExponentialBackoff,
     ) {
-        let replica = socket.is_none();
+        let replica = streams.replica;
+        let races = streams.races.clone();
         let mut revised = races.revised.subscribe();
-        let mut streams = Streams {
-            replica,
-            races,
-            ..Streams::default()
-        };
+        let lane = streams.lane;
         loop {
             if rx.has_changed().is_err() {
                 return;
@@ -761,7 +772,7 @@ impl Feed {
                 result = run => match result {
                     Ok(()) if replica => continue,
                     Ok(()) => return,
-                    Err(error) => log::warn!("GRVT public feed interrupted (replica={replica}): {error:#}"),
+                    Err(error) => log::warn!("GRVT public feed interrupted (replica={replica}, lane={lane}): {error:#}"),
                 }
             }
             if started.elapsed() >= STABLE_CONNECTION {
@@ -992,6 +1003,7 @@ impl Feed {
         let deadline = sleep(pong_timeout);
         tokio::pin!(deadline);
         let mut awaiting_pong = false;
+        let mut report = Instant::now();
         let mut ping_id = 0_u64;
         let mut conn = Connection::default();
         while let Ok(update) = refresh.try_recv() {
@@ -1032,6 +1044,10 @@ impl Feed {
                         .collect();
                 }
                 _ = health.tick() => {
+                    if report.elapsed() >= Duration::from_secs(60) {
+                        log::info!("GRVT depth lane={} wins={} duplicates={}", streams.lane, streams.wins, streams.duplicates);
+                        report = Instant::now();
+                    }
                     streams.races.stalled(&conn, &mut effects)?;
                     if let Some(key) = conn.overdue(io_timeout) {
                         if key.0 != Stream::Book || !conn.resyncs.contains_key(&key) {
@@ -1194,6 +1210,11 @@ impl Feed {
             let decision = streams
                 .races
                 .offer(&mut sub.cursor, generation, frame, book, *event)?;
+            match decision {
+                Decision::Publish => streams.wins = streams.wins.saturating_add(1),
+                Decision::Duplicate => streams.duplicates = streams.duplicates.saturating_add(1),
+                _ => {}
+            }
             if decision != Decision::Publish {
                 effects.truncate(start);
                 if matches!(decision, Decision::Conflict | Decision::Resubscribe) {
@@ -1408,13 +1429,13 @@ mod tests {
             channels: &[(Channel, &str)],
             url_http: &str,
         ) -> anyhow::Result<(TcpListener, Self)> {
-            Self::launch(channels, url_http, false).await
+            Self::launch(channels, url_http, 1).await
         }
 
         async fn launch(
             channels: &[(Channel, &str)],
             url_http: &str,
-            redundant: bool,
+            connections: usize,
         ) -> anyhow::Result<(TcpListener, Self)> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let cancel = CancellationToken::new();
@@ -1423,7 +1444,8 @@ mod tests {
                 url_http,
                 &cancel,
             )?;
-            if redundant {
+            feed.config.connections = connections;
+            if connections > 1 {
                 feed.config.redundant_books = GrvtDataClientConfig::default().redundant_books;
                 for &(_, symbol) in channels {
                     let tick = if symbol == "SOL_USDT_Perp" {
@@ -1583,8 +1605,7 @@ mod tests {
     }
 
     async fn three_books() -> anyhow::Result<(Client, Server, Server, Server)> {
-        let (listener, mut client) =
-            Client::launch(&[(Channel::Depth, BTC)], NO_HTTP, true).await?;
+        let (listener, mut client) = Client::launch(&[(Channel::Depth, BTC)], NO_HTTP, 3).await?;
         let mut a = Server::accept(&listener).await?;
         let mut b = Server::accept(&listener).await?;
         let mut c = Server::accept(&listener).await?;
@@ -1695,7 +1716,7 @@ mod tests {
     async fn captured_sol_on_three_sockets_replays_once() -> anyhow::Result<()> {
         let symbol = "SOL_USDT_Perp";
         let (listener, mut client) =
-            Client::launch(&[(Channel::Depth, symbol)], NO_HTTP, true).await?;
+            Client::launch(&[(Channel::Depth, symbol)], NO_HTTP, 3).await?;
         let mut servers = [
             Server::accept(&listener).await?,
             Server::accept(&listener).await?,
@@ -1739,6 +1760,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_count_controls_real_sockets() -> anyhow::Result<()> {
+        for connections in [0, 9] {
+            assert!(
+                GrvtDataClientConfig {
+                    connections,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for connections in [1, 2, 4] {
+            let (listener, client) =
+                Client::launch(&[(Channel::Depth, BTC)], NO_HTTP, connections).await?;
+            let mut peers = Vec::new();
+            for _ in 0..connections {
+                let mut peer = Server::accept(&listener).await?;
+                peer.request().await?;
+                peers.push(peer);
+            }
+            assert!(
+                timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+            client.stop().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replicas_only_request_selected_depth() -> anyhow::Result<()> {
         let channels = [
             (Channel::Depth, BTC),
@@ -1747,7 +1799,7 @@ mod tests {
             (Channel::Depth, "XRP_USDT_Perp"),
             (Channel::Trades, BTC),
         ];
-        let (listener, client) = Client::launch(&channels, NO_HTTP, true).await?;
+        let (listener, client) = Client::launch(&channels, NO_HTTP, 3).await?;
         let mut primary = Server::accept(&listener).await?;
         let mut second = Server::accept(&listener).await?;
         let mut third = Server::accept(&listener).await?;
