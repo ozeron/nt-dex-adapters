@@ -30,6 +30,7 @@ pub enum Decision {
     Conflict,
 }
 
+#[derive(Debug)]
 pub struct FirstValid<T> {
     stall: Duration,
     head: Option<(u64, T, Instant)>,
