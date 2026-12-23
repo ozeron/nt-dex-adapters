@@ -34,7 +34,7 @@
 //!   Retiring demand cancels the retry. A timeout on a book retry stays local. Initial timeouts,
 //!   repeated non-book failures, heartbeat failures and transport errors reconnect the socket.
 //!   Set `debug_frames` to log every raw frame.
-
+//!
 //! Two auxiliary sockets share only selected depth demand. Each validates its own L2
 //! book. The first matching continuation wins, even when the primary is reconnecting.
 //! GRVT gateways can assign different global sequences to identical batches. Match
@@ -702,7 +702,7 @@ impl Feed {
             )
         };
         let delays = [backoff()?, backoff()?, backoff()?];
-        Ok(async move {
+        Ok(Box::pin(async move {
             let races = Arc::new(Races::new());
             let [primary, second, third] = delays;
             let spare = |delay| {
@@ -720,7 +720,7 @@ impl Feed {
                 () = spare(second) => {}
                 () = spare(third) => {}
             }
-        })
+        }))
     }
 
     async fn run_lane(
