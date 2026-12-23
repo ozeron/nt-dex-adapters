@@ -326,6 +326,10 @@ pub(crate) struct WireBook<'a> {
 const F_LAST: u8 = RecordFlag::F_LAST as u8;
 
 impl WireBook<'_> {
+    pub(crate) fn event(&self) -> anyhow::Result<UnixNanos> {
+        nanos(self.event_time.0)
+    }
+
     pub(crate) fn truncate(&mut self, depth: usize) {
         self.bids.truncate(depth);
         self.asks.truncate(depth);

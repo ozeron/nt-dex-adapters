@@ -37,6 +37,9 @@
 
 //! Two auxiliary sockets share only selected depth demand. Each validates its own L2
 //! book. The first matching continuation wins, even when the primary is reconnecting.
+//! GRVT gateways can assign different global sequences to identical batches. Match
+//! on exchange event nanoseconds and exact L2 state. Require the winning raw sequence
+//! to advance too. Never synthesize sequence numbers or stitch unmatched deltas.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -275,7 +278,7 @@ impl State {
         wants: impl Fn(Channel) -> bool,
         published: &mut HashMap<InstrumentId, u64>,
         out: &mut Vec<Effect>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<UnixNanos>> {
         let Inbound {
             feed,
             snapshot,
@@ -322,7 +325,7 @@ impl State {
                     wire.update(spec, sequence, received)?
                 };
                 let Some(deltas) = deltas else {
-                    return Ok(());
+                    return Ok(Some(wire.event()?));
                 };
                 let book = book
                     .as_mut()
@@ -335,10 +338,12 @@ impl State {
                     );
                 }
                 published.insert(spec.id, deltas.sequence);
+                let event = deltas.ts_event;
                 out.push(Effect::Publish(Data::BookDeltas(Box::new(deltas))));
+                return Ok(Some(event));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn complete(&mut self, key: Key) -> Vec<Effect> {
@@ -364,12 +369,12 @@ type Levels = Vec<(
 
 struct Race {
     generation: u64,
-    floor: Option<u64>,
+    floor: Option<(u64, u64)>,
     copies: FirstValid<Levels>,
 }
 
 impl Race {
-    fn new(generation: u64, floor: Option<u64>) -> Self {
+    fn new(generation: u64, floor: Option<(u64, u64)>) -> Self {
         Self {
             generation,
             floor,
@@ -378,7 +383,7 @@ impl Race {
     }
 
     fn reset(&mut self, generation: u64) {
-        *self = Self::new(generation, self.copies.sequence().or(self.floor));
+        *self = Self::new(generation, self.floor);
     }
 }
 
@@ -408,12 +413,29 @@ impl Races {
         Ok(())
     }
 
+    fn stalled(&self, conn: &Connection, out: &mut Vec<Effect>) -> anyhow::Result<()> {
+        let books = self
+            .books
+            .lock()
+            .map_err(|_| anyhow::anyhow!("book race poisoned"))?;
+        for (&id, race) in books.iter() {
+            let key = (Stream::Book, id);
+            if let Some(sub) = conn.subscriptions.get(&key)
+                && race.copies.needs_snapshot(&sub.cursor, Instant::now())
+            {
+                out.push(Effect::Resync(key, "no aligned copy advanced".to_owned()));
+            }
+        }
+        Ok(())
+    }
+
     fn offer(
         &self,
         cursor: &mut Cursor,
         generation: u64,
         frame: &Inbound<'_>,
         book: &OrderBook,
+        event: UnixNanos,
     ) -> anyhow::Result<Decision> {
         let mut books = self
             .books
@@ -428,8 +450,18 @@ impl Races {
         if generation > race.generation {
             race.reset(generation);
         }
-        if race.floor.is_some_and(|floor| frame.sequence < floor) {
-            return Ok(Decision::Resubscribe);
+        let position = event.as_u64();
+        let snapshot = frame.snapshot.is_some();
+        if race.copies.position().is_none_or(|last| position > last)
+            && race.floor.is_some_and(|(time, floor)| {
+                position < time || frame.sequence < floor || (!snapshot && frame.sequence == floor)
+            })
+        {
+            if race.copies.position().is_none() {
+                return Ok(Decision::Resubscribe);
+            }
+            cursor.defer(position);
+            return Ok(Decision::Wait);
         }
         let levels = book
             .bids(None)
@@ -440,13 +472,13 @@ impl Races {
                     .map(|order| (order.side, order.price, order.size))
             })
             .collect();
-        Ok(race.copies.offer(
-            cursor,
-            frame.sequence,
-            frame.snapshot.is_some(),
-            levels,
-            Instant::now(),
-        ))
+        let decision = race
+            .copies
+            .offer(cursor, position, snapshot, levels, Instant::now());
+        if decision == Decision::Publish {
+            race.floor = Some((position, frame.sequence));
+        }
+        Ok(decision)
     }
 }
 
@@ -707,6 +739,9 @@ impl Feed {
             ..Streams::default()
         };
         loop {
+            if rx.has_changed().is_err() {
+                return;
+            }
             if replica && rx.wait_for(|d| self.replicas_wanted(d)).await.is_err() {
                 return;
             }
@@ -724,7 +759,7 @@ impl Feed {
                 biased;
                 _ = revised.changed(), if replica => continue,
                 result = run => match result {
-                    Ok(()) if replica && rx.has_changed().is_ok() => continue,
+                    Ok(()) if replica => continue,
                     Ok(()) => return,
                     Err(error) => log::warn!("GRVT public feed interrupted (replica={replica}): {error:#}"),
                 }
@@ -997,6 +1032,7 @@ impl Feed {
                         .collect();
                 }
                 _ = health.tick() => {
+                    streams.races.stalled(&conn, &mut effects)?;
                     if let Some(key) = conn.overdue(io_timeout) {
                         if key.0 != Stream::Book || !conn.resyncs.contains_key(&key) {
                             anyhow::bail!("GRVT {} acknowledgement or snapshot timeout for {}", key.0.wire(), self.selector(key));
@@ -1117,29 +1153,47 @@ impl Feed {
                 .context("GRVT snapshot before its reply")?,
             None => sequence,
         };
-        let spec = self.spec(key.1)?;
-        let state = streams
-            .states
-            .get_mut(&key)
-            .context("GRVT subscription without state")?;
         let frame = Inbound {
             feed,
             snapshot,
             sequence,
-            spec,
+            spec: self.spec(key.1)?,
             received,
         };
+        self.deliver(key, &frame, demand, sub, streams, effects)
+    }
+
+    fn deliver(
+        &self,
+        key: Key,
+        frame: &Inbound<'_>,
+        demand: &Demand,
+        sub: &mut Subscription,
+        streams: &mut Streams,
+        effects: &mut Vec<Effect>,
+    ) -> anyhow::Result<()> {
+        let (stream, _) = key;
+        let Inbound {
+            spec,
+            sequence,
+            snapshot,
+            ..
+        } = *frame;
+        let state = streams
+            .states
+            .get_mut(&key)
+            .context("GRVT subscription without state")?;
         let wants = |channel: Channel| demand.contains_key(&(channel, spec.id));
         let start = effects.len();
-        let result = state.apply(&frame, wants, &mut streams.published, effects);
-        if result.is_ok()
+        let result = state.apply(frame, wants, &mut streams.published, effects);
+        if let Ok(Some(event)) = &result
             && self.redundant(spec.id)
             && let Kind::Book(Some(book)) = &state.kind
         {
             let generation = *streams.active.get(&key).context("book without demand")?;
             let decision = streams
                 .races
-                .offer(&mut sub.cursor, generation, &frame, book)?;
+                .offer(&mut sub.cursor, generation, frame, book, *event)?;
             if decision != Decision::Publish {
                 effects.truncate(start);
                 if matches!(decision, Decision::Conflict | Decision::Resubscribe) {
@@ -1372,7 +1426,11 @@ mod tests {
             if redundant {
                 feed.config.redundant_books = GrvtDataClientConfig::default().redundant_books;
                 for &(_, symbol) in channels {
-                    let tick = spec(symbol)?;
+                    let tick = if symbol == "SOL_USDT_Perp" {
+                        crate::fixtures::spec(symbol)?
+                    } else {
+                        spec(symbol)?
+                    };
                     feed.instruments
                         .write(|map| map.insert(symbol.to_owned(), tick))?;
                 }
@@ -1471,10 +1529,21 @@ mod tests {
         bids: &[(&str, &str)],
         asks: &[(&str, &str)],
     ) -> Message {
+        timed_book(symbol, sequence, prev, sequence, bids, asks)
+    }
+
+    fn timed_book(
+        symbol: &str,
+        sequence: u64,
+        prev: u64,
+        event: u64,
+        bids: &[(&str, &str)],
+        asks: &[(&str, &str)],
+    ) -> Message {
         Message::text(
             json!({"stream":"v1.book.d","selector":format!("{symbol}@100"),
                 "sequence_number":sequence.to_string(),"prev_sequence_number":prev.to_string(),
-                "feed":{"event_time":"1795983074100000477","instrument":symbol,
+                "feed":{"event_time":T0.saturating_add(event).to_string(),"instrument":symbol,
                 "bids":levels(bids),"asks":levels(asks)}})
             .to_string(),
         )
@@ -1565,6 +1634,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn distinct_gateway_numbers_match_by_event_and_reject_sequence_rollback()
+    -> anyhow::Result<()> {
+        let (mut client, mut a, mut b, mut c) = three_books().await?;
+        a.send(timed_book(BTC, 42, 10, 1, &[("100.0", "2.0")], &[]))
+            .await?;
+        assert_eq!(
+            client.book().await?,
+            (spec(BTC)?.id, BookAction::Update, 42)
+        );
+        b.send(timed_book(BTC, 25, 10, 1, &[("100.0", "2.0")], &[]))
+            .await?;
+        c.send(timed_book(BTC, 31, 10, 1, &[("100.0", "2.0")], &[]))
+            .await?;
+        b.send(timed_book(BTC, 41, 25, 2, &[("100.0", "3.0")], &[]))
+            .await?;
+        assert!(client.quiet().await);
+        c.send(timed_book(BTC, 49, 31, 2, &[("100.0", "3.0")], &[]))
+            .await?;
+        assert_eq!(
+            client.book().await?,
+            (spec(BTC)?.id, BookAction::Update, 49)
+        );
+        assert!(client.quiet().await);
+        client.stop().await
+    }
+
+    #[tokio::test]
     async fn crossing_gap_and_conflicting_copy_do_not_poison_other_lanes() -> anyhow::Result<()> {
         let (mut client, mut a, mut b, mut c) = three_books().await?;
         a.send(book(11, 10, &[("100.2", "1.0")], &[])).await?;
@@ -1577,14 +1673,68 @@ mod tests {
             (spec(BTC)?.id, BookAction::Update, 11)
         );
         a.ack(&retry, 11, 1).await?;
-        a.send(book(0, 0, &[("100.0", "9.0")], &[("100.1", "1.0")]))
-            .await?;
+        a.send(timed_book(
+            BTC,
+            0,
+            0,
+            11,
+            &[("100.0", "9.0")],
+            &[("100.1", "1.0")],
+        ))
+        .await?;
         a.request().await?;
         c.send(book(12, 11, &[("100.0", "3.0")], &[])).await?;
         assert_eq!(
             client.book().await?,
             (spec(BTC)?.id, BookAction::Update, 12)
         );
+        client.stop().await
+    }
+
+    #[tokio::test]
+    async fn captured_sol_on_three_sockets_replays_once() -> anyhow::Result<()> {
+        let symbol = "SOL_USDT_Perp";
+        let (listener, mut client) =
+            Client::launch(&[(Channel::Depth, symbol)], NO_HTTP, true).await?;
+        let mut servers = [
+            Server::accept(&listener).await?,
+            Server::accept(&listener).await?,
+            Server::accept(&listener).await?,
+        ];
+        for server in &mut servers {
+            let request = server.request().await?;
+            assert_eq!(request.get("id"), Some(&json!(1)));
+        }
+        let rows = crate::fixtures::rows(include_str!("../test_data/startup-book-SOL.jsonl"))?;
+        let mut replay = OrderBook::new(spec(symbol)?.id, BookType::L2_MBP);
+        let mut seen = 0_usize;
+        for (_, raw) in rows {
+            for server in &mut servers {
+                server.send(Message::text(raw.clone())).await?;
+            }
+            if let parse::Frame::Feed { sequence, .. } = parse::frame(&raw)? {
+                let Data::BookDeltas(batch) = client.next().await? else {
+                    anyhow::bail!("expected book");
+                };
+                assert_eq!(
+                    batch.sequence,
+                    if sequence == 0 {
+                        10_658_122_744_900_000
+                    } else {
+                        sequence
+                    }
+                );
+                replay.apply_deltas(&batch)?;
+                anyhow::ensure!(
+                    replay.best_bid_price().context("missing bid")?
+                        < replay.best_ask_price().context("missing ask")?,
+                    "crossed SOL"
+                );
+                seen = seen.saturating_add(1);
+            }
+        }
+        assert_eq!(seen, 41);
+        assert!(client.quiet().await);
         client.stop().await
     }
 
