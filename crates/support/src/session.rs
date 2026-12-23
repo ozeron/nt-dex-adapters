@@ -4,8 +4,23 @@
 use std::time::Duration;
 
 use anyhow::Context;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
+
+/// Poll peers on one task so validation and emission remain serialized.
+/// Socket retries belong inside each peer. Returning ends the subscription group.
+pub async fn supervise(
+    cancel: &CancellationToken,
+    lanes: impl IntoIterator<Item = impl Future<Output = ()>>,
+) {
+    let mut group: FuturesUnordered<_> = lanes.into_iter().collect();
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {}
+        _ = group.next() => {}
+    }
+}
 
 #[derive(Debug)]
 pub struct Tasks {

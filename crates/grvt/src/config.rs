@@ -9,6 +9,7 @@ pub struct GrvtDataClientConfig {
     pub io_timeout_secs: u64,
     pub heartbeat_secs: u64,
     pub pong_timeout_secs: u64,
+    pub connections: usize,
     pub redundant_books: Vec<String>,
     pub book_rate_ms: u16,
     pub trade_snapshot: u16,
@@ -24,6 +25,7 @@ impl Default for GrvtDataClientConfig {
             io_timeout_secs: 10,
             heartbeat_secs: 10,
             pong_timeout_secs: 5,
+            connections: 3,
             redundant_books: ["BTC_USDT_Perp", "ETH_USDT_Perp", "SOL_USDT_Perp"]
                 .map(str::to_owned)
                 .to_vec(),
@@ -37,6 +39,10 @@ impl Default for GrvtDataClientConfig {
 
 impl GrvtDataClientConfig {
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=8).contains(&self.connections),
+            "GRVT connections must be 1..=8"
+        );
         for symbol in &self.redundant_books {
             crate::instrument_id(symbol)?;
         }
